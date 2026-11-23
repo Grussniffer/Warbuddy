@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const core = require("../src/core.cjs");
+const warAlerts = require("../src/war-alerts.cjs");
 
 const readFile = async (...args) => {
   const source = await readFileRaw(...args);
@@ -79,6 +80,7 @@ const bootUserscript = async (href, { withBody = true, visibilityState = "hidden
   let routeCheck = null;
   const context = {
     WarbuddyCore: core,
+    WarbuddyAlerts: warAlerts,
     URL,
     console,
     document,
@@ -686,6 +688,8 @@ describe("Warbuddy live state", () => {
       state: { lastLiveDataAt: 0, scores: new Map(), retaliation: { attacks: [] } },
       syncTrustedClock: (value) => samples.push(value),
       applyDibsSnapshot() {},
+      observeAlliedChain() {},
+      checkAlertSounds() {},
       scheduleRender() {},
       setTimeout() { return 0; },
       result: null,
@@ -695,19 +699,25 @@ describe("Warbuddy live state", () => {
   });
 
   it("applies full snapshots and ordered deltas", () => {
+    const firstSample = "2026-09-03T10:00:00.000Z";
+    const secondSample = "2026-09-03T10:00:05.000Z";
     const full = core.applyRosterUpdate(undefined, {
       version: 4,
+      sampledAt: firstSample,
       members: [{ member_id: 1, member_name: "One" }, { member_id: 2, member_name: "Two" }],
     });
     const delta = core.applyRosterUpdate(full, {
       baseVersion: 4,
       version: 5,
+      sampledAt: secondSample,
       changedMembers: [{ member_id: 2, member_name: "Two updated" }],
       removedMemberIds: [1],
     });
     assert.equal(delta.needsSnapshot, false);
     assert.deepEqual(delta.members, [{ member_id: 2, member_name: "Two updated" }]);
     assert.equal(delta.version, 5);
+    assert.equal(full.sampledAt, Date.parse(firstSample));
+    assert.equal(delta.sampledAt, Date.parse(secondSample));
   });
 
   it("accepts a matching lightweight freshness event without replacing roster members", () => {
@@ -726,6 +736,7 @@ describe("Warbuddy live state", () => {
     assert.equal(refreshed.needsSnapshot, false);
     assert.equal(refreshed.version, 8);
     assert.equal(refreshed.members, current.members);
+    assert.equal(refreshed.sampledAt, Date.parse("2026-09-03T10:00:00.000Z"));
   });
 
   it("requests a snapshot for orphaned or mismatched freshness events", () => {
@@ -766,21 +777,30 @@ describe("Warbuddy live state", () => {
   });
 
   it("keeps waiting for a full snapshot after a roster version gap", () => {
-    const missing = core.applyRosterUpdate({ version: 4, members: [{ member_id: 1 }] }, {
+    const sampledAt = Date.parse("2026-09-03T10:00:00.000Z");
+    const newerSample = "2026-09-03T10:00:05.000Z";
+    const missing = core.applyRosterUpdate({ version: 4, sampledAt, members: [{ member_id: 1 }] }, {
       baseVersion: 5,
       version: 6,
+      sampledAt: newerSample,
       changedMembers: [{ member_id: 2 }],
     });
     const laterDelta = core.applyRosterUpdate(missing, {
       baseVersion: 4,
       version: 7,
+      sampledAt: newerSample,
       changedMembers: [{ member_id: 3 }],
     });
-    const emptyDelta = core.applyRosterUpdate(missing, { baseVersion: 6, version: 7 });
+    const emptyDelta = core.applyRosterUpdate(missing, { baseVersion: 6, version: 7, sampledAt: newerSample });
+    const freshness = core.applyRosterUpdate(missing, { mode: "freshness", version: 4, sampledAt: newerSample });
 
     assert.equal(laterDelta.needsSnapshot, true);
     assert.equal(emptyDelta.needsSnapshot, true);
     assert.deepEqual(laterDelta.members, [{ member_id: 1 }]);
+    assert.equal(laterDelta.sampledAt, sampledAt);
+    assert.equal(emptyDelta.sampledAt, sampledAt);
+    assert.equal(freshness.needsSnapshot, true);
+    assert.equal(freshness.sampledAt, sampledAt);
   });
 
   it("prefers the score's explicit opponent over extra tracked rosters", () => {
@@ -1271,6 +1291,7 @@ describe("Warbuddy panel state", () => {
         },
         clearLiveFactionData() { clearCalls += 1; },
         loadTargetGroups() {},
+        loadAlertPreferences() {},
         syncTabBrokerIdentity() {},
         result: null,
       };

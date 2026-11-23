@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Warbuddy
 // @namespace    https://grusmedia.no/warbuddy
-// @version      0.1.77
+// @version      0.1.78
 // @description  Shows a war action queue, shared target Dibs, Medout buddies, watched targets, and live retaliation opportunities inside Torn.
 // @author       SneipLadd [2813921]
 // @homepageURL  https://github.com/Grussniffer/Warbuddy
@@ -956,24 +956,26 @@
   const applyRosterUpdate = (current, payload) => {
     const existing = current || { version: 0, members: [] };
     const version = Number(payload?.version || 0);
+    const sampledAt = toTimestampMs(payload?.sampledAt);
+    const newerSample = sampledAt > (existing.sampledAt || 0) ? { sampledAt } : {};
     if (payload?.mode === "freshness") {
       if (!current || existing.needsSnapshot || !version || existing.version !== version) {
         return { ...existing, needsSnapshot: true };
       }
-      return { ...existing, needsSnapshot: false };
+      return { ...existing, ...newerSample, needsSnapshot: false };
     }
     if (Array.isArray(payload?.members)) {
-      return { version, members: payload.members.slice(), needsSnapshot: false };
+      return { version, members: payload.members.slice(), ...(sampledAt ? { sampledAt } : {}), needsSnapshot: false };
     }
     if (existing.needsSnapshot) return { ...existing, needsSnapshot: true };
 
     const changed = Array.isArray(payload?.changedMembers) ? payload.changedMembers : [];
     const removed = new Set((payload?.removedMemberIds || []).map((id) => Number(id)));
-    if (!changed.length && !removed.size) return { ...existing, needsSnapshot: false };
     const baseVersion = Number(payload?.baseVersion || 0);
     if (baseVersion && existing.version !== baseVersion) {
       return { ...existing, needsSnapshot: true };
     }
+    if (!changed.length && !removed.size) return { ...existing, ...newerSample, needsSnapshot: false };
 
     const byId = new Map(existing.members.map((member) => [Number(member?.member_id || 0), member]));
     for (const memberId of removed) byId.delete(memberId);
@@ -981,6 +983,8 @@
     return {
       version: version || existing.version,
       members: Array.from(byId.values()),
+      ...(existing.sampledAt ? { sampledAt: existing.sampledAt } : {}),
+      ...newerSample,
       needsSnapshot: false,
     };
   };
@@ -1223,6 +1227,216 @@
   };
 });
 
+(function attachWarbuddyAlerts(root, factory) {
+  const core = root.WarbuddyCore || (typeof module === "object" && module.exports ? require("./core.cjs") : undefined);
+  const api = factory(root, core);
+  if (typeof module === "object" && module.exports) module.exports = api;
+  root.WarbuddyAlerts = api;
+})(typeof globalThis !== "undefined" ? globalThis : this, function createWarbuddyAlerts(root, core) {
+  "use strict";
+
+  const soundOptions = [
+    { id: "dibs", name: "Dibs", description: "10s before hospital release", testLabel: "Test Dibs" },
+    { id: "chain", name: "Chain warning", description: "", testLabel: "Test chain" },
+    { id: "bonus", name: "Bonus hit", description: "Within 5 hits of a bonus", testLabel: "Test bonus" },
+  ];
+  const minimumChainSeconds = 1;
+  const maximumChainSeconds = 300;
+  const minimumChainHits = 10;
+  const hospitalSampleMaxAge = 30_000;
+  const hospitalWarningLead = 10_000;
+  const bonusMilestones = [10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
+  const nextChainBonus = (hits) => bonusMilestones.find((bonus) => bonus > hits);
+  const earliestTimestamp = Date.UTC(2020, 0, 1);
+  const latestTimestamp = Date.UTC(2100, 0, 1);
+  const isValidTimestamp = (at) => at >= earliestTimestamp && at <= latestTimestamp;
+  const toTimestamp = (value) => {
+    const timestamp = core.toTimestampMs(value);
+    return isValidTimestamp(timestamp) ? timestamp : 0;
+  };
+
+  const gainForDecibels = (db) => 10 ** (db / 20);
+  const volumeGain = { low: .5 * gainForDecibels(4), medium: gainForDecibels(4), high: 4 * gainForDecibels(4) };
+  const cueGain = { dibs: gainForDecibels(5), chain: gainForDecibels(6), bonus: gainForDecibels(5) };
+  const tones = {
+    dibs: [[659, 0, .15, .065], [988, .19, .23, .065]],
+    chain: [[880, 0, .11, .07, "triangle"], [659, .15, .11, .07, "triangle"], [880, .30, .15, .07, "triangle"]],
+    bonus: [[523, 0, .12, .06], [784, .15, .12, .06], [1047, .30, .19, .05]],
+  };
+
+  function normalizeSettings(value) {
+    const settings = { dibs: true, chain: false, bonus: false, chainSeconds: 60, volume: "medium" };
+    for (const { id } of soundOptions) {
+      if (typeof value?.[id] === "boolean") settings[id] = value[id];
+    }
+    if (value?.volume === "low" || value?.volume === "high") settings.volume = value.volume;
+    if (typeof value?.chainSeconds === "number" && Number.isFinite(value.chainSeconds)) {
+      settings.chainSeconds = Math.min(maximumChainSeconds, Math.max(minimumChainSeconds, Math.round(value.chainSeconds)));
+    }
+    return settings;
+  }
+
+  function dibsAlerts({ playerId, factionId, now, dibs, enemyMembers, rosterSampledAt }) {
+    if (String(dibs?.factionId || "") !== factionId || dibs.available === false || !Array.isArray(dibs.claims)) return [];
+    const alerts = [];
+    for (const claim of dibs.claims) {
+      if (String(claim?.claimedByPlayerId || "") !== playerId || claim.releasedAt) continue;
+      const claimExpiresAt = toTimestamp(claim.expiresAt);
+      if (claimExpiresAt <= now) continue;
+      const targetFactionId = String(claim.targetFactionId || "");
+      const target = enemyMembers.find((member) => Number(member?.member_id) === Number(claim.targetMemberId)
+        && targetFactionId && String(member?.faction_id || "") === targetFactionId);
+      if (!target) continue;
+      const { state, until: hospitalUntil } = core.memberAvailability(target, now);
+      if (state !== "hospital" || !isValidTimestamp(hospitalUntil) || hospitalUntil <= now || claimExpiresAt < hospitalUntil) continue;
+      const factionSample = rosterSampledAt instanceof Map ? rosterSampledAt.get(targetFactionId) : rosterSampledAt?.[targetFactionId];
+      const sampledAt = Math.max(toTimestamp(target.roster_updated_at), toTimestamp(factionSample));
+      if (!sampledAt) continue;
+      const at = hospitalUntil - hospitalWarningLead;
+      const expiresAt = Math.min(hospitalUntil, claimExpiresAt, sampledAt + hospitalSampleMaxAge);
+      if (at < expiresAt) alerts.push({
+        kind: "dibs",
+        key: `dibs:${dibs.warId || factionId}:${claim.targetMemberId}:${claim.claimedAt}:${hospitalUntil}`,
+        at,
+        expiresAt,
+      });
+    }
+    return alerts;
+  }
+
+  function createAlertTracker() {
+    const heard = new Set();
+    let chain;
+
+    function activeChain(factionId, alliedScore, now) {
+      if (!factionId || String(alliedScore?.factionId || alliedScore?.faction_id || "") !== factionId) return;
+      const hits = Number(alliedScore.chain);
+      if (!Number.isSafeInteger(hits) || hits < 0) return;
+      const scope = `${factionId}:${alliedScore.start || ""}`;
+      if (chain?.scope !== scope) chain = { scope, hits, run: 0, cooling: false };
+      else if (hits !== chain.hits) {
+        const newRun = hits === 0 || (hits > chain.hits && chain.cooling);
+        chain = { scope, hits, run: chain.run + Number(newRun), cooling: hits > 0 && hits < chain.hits };
+      }
+      const expiresAt = core.chainDeadline(alliedScore);
+      if (chain.cooling || !hits || !isValidTimestamp(expiresAt) || expiresAt <= now) return;
+      return { ...chain, expiresAt };
+    }
+
+    function pending({ playerId, factionId, now, settings, alliedScore, dibs, enemyMembers = [], rosterSampledAt }) {
+      playerId = String(playerId || "");
+      factionId = String(factionId || "");
+      if (!playerId || !factionId || !Number.isFinite(now)) return [];
+      const alerts = settings.dibs ? dibsAlerts({ playerId, factionId, now, dibs, enemyMembers, rosterSampledAt }) : [];
+      const current = activeChain(factionId, alliedScore, now);
+      if (current) {
+        const { scope, hits, run, expiresAt } = current;
+        if (settings.chain && hits >= minimumChainHits) alerts.push({
+          kind: "chain", key: `chain:${scope}:${hits}:${expiresAt}`, at: expiresAt - settings.chainSeconds * 1_000, expiresAt,
+        });
+        const bonus = settings.bonus ? nextChainBonus(hits) : undefined;
+        if (bonus !== undefined && bonus - hits <= 5) alerts.push({
+          kind: "bonus", key: `bonus:${scope}:${run}:${bonus}`, at: now, expiresAt,
+        });
+      }
+      return alerts.filter(({ key, expiresAt }) => expiresAt > now && !heard.has(key));
+    }
+
+    return {
+      pending,
+      markPlayed(key) {
+        heard.add(key);
+        if (heard.size > 256) heard.delete(heard.values().next().value);
+      },
+      chainSummary({ factionId, alliedScore, now }) {
+        const current = activeChain(String(factionId || ""), alliedScore, now);
+        if (!current) return;
+        const { hits, expiresAt } = current;
+        const bonus = nextChainBonus(hits);
+        return {
+          hits,
+          secondsLeft: hits >= minimumChainHits ? Math.ceil((expiresAt - now) / 1_000) : undefined,
+          hitsToBonus: bonus === undefined ? undefined : bonus - hits,
+        };
+      },
+    };
+  }
+
+  class SynthAudio {
+    context = null;
+    voices = new Set();
+
+    constructor(onReadyChange) {
+      this.onReadyChange = onReadyChange;
+    }
+
+    async unlock() {
+      try {
+        if (!this.context) {
+          const AudioContext = root.AudioContext || root.webkitAudioContext;
+          const context = new AudioContext();
+          this.context = context;
+          context.onstatechange = () => {
+            if (this.context === context) this.onReadyChange?.(context.state === "running");
+          };
+        }
+        const context = this.context;
+        if (context.state === "suspended" || context.state === "interrupted") await context.resume();
+        return this.context === context && context.state === "running";
+      } catch {
+        return false;
+      }
+    }
+
+    play(kind, volume, delay = 0) {
+      const context = this.context;
+      if (context?.state !== "running" || !soundOptions.some(({ id }) => id === kind)) return false;
+      const scale = (volumeGain[volume] || volumeGain.medium) * cueGain[kind];
+      const baseTime = context.currentTime + delay;
+      for (const [frequency, offset, duration, gain, shape = "sine"] of tones[kind]) {
+        const oscillator = context.createOscillator();
+        const envelope = context.createGain();
+        const start = baseTime + offset;
+        oscillator.type = shape;
+        oscillator.frequency.setValueAtTime(frequency, start);
+        envelope.gain.setValueAtTime(0, start);
+        envelope.gain.linearRampToValueAtTime(gain * scale, start + .008);
+        envelope.gain.exponentialRampToValueAtTime(.0001, start + duration);
+        oscillator.connect(envelope);
+        envelope.connect(context.destination);
+        this.voices.add(oscillator);
+        oscillator.onended = () => {
+          oscillator.disconnect();
+          envelope.disconnect();
+          this.voices.delete(oscillator);
+        };
+        oscillator.start(start);
+        oscillator.stop(start + duration + .01);
+      }
+      return true;
+    }
+
+    silence() {
+      for (const voice of this.voices) {
+        try { voice.stop(); } catch { /* It already ended. */ }
+      }
+      this.voices.clear();
+    }
+
+    dispose() {
+      this.silence();
+      const context = this.context;
+      this.context = null;
+      if (context) {
+        context.onstatechange = null;
+        void context.close().catch(() => {});
+      }
+    }
+  }
+
+  return { createAlertTracker, normalizeSettings, soundOptions, minimumChainSeconds, maximumChainSeconds, minimumChainHits, nextChainBonus, SynthAudio };
+});
+
 (function initializeWarbuddyTabBroker(globalScope, factory) {
   const api = factory();
   if (typeof module === "object" && module?.exports) module.exports = api;
@@ -1269,6 +1483,7 @@
     const onRoleChange = typeof options.onRoleChange === "function" ? options.onRoleChange : noop;
     const onLeaderChange = typeof options.onLeaderChange === "function" ? options.onLeaderChange : noop;
     const onDemandChange = typeof options.onDemandChange === "function" ? options.onDemandChange : noop;
+    const onRetentionChange = typeof options.onRetentionChange === "function" ? options.onRetentionChange : noop;
     const onData = typeof options.onData === "function" ? options.onData : noop;
     const onRequest = typeof options.onRequest === "function"
       ? options.onRequest
@@ -1286,10 +1501,12 @@
         tabId,
         setScope: noop,
         setActive: noop,
+        setRetained: noop,
         isLeader: () => true,
         hasLeader: () => false,
         leaderId: () => "",
         hasDemand: () => false,
+        hasRetainedDemand: () => false,
         shouldOwnTransport: () => true,
         broadcast: () => false,
         request: () => Promise.reject(new Error("Cross-tab sharing is unavailable")),
@@ -1301,11 +1518,13 @@
     let closed = false;
     let scope = "";
     let active = false;
+    let retained = false;
     let leader = "";
     let leaderTerm = "";
     let leaderSeenAt = 0;
     let role = "follower";
     let demand = false;
+    let retainedDemand = false;
     let idleUntil = 0;
     let electionTimer = 0;
     let probedLeader = "";
@@ -1337,6 +1556,19 @@
       else if (role === "leader") idleUntil = now() + idleGraceMs;
       onDemandChange(demand);
     };
+    const currentRetainedDemand = () => {
+      if (closed || !scope) return false;
+      if (retained) return true;
+      const cutoff = now() - leaderTimeoutMs;
+      for (const peer of peers.values()) if (peer.retained && peer.seenAt >= cutoff) return true;
+      return false;
+    };
+    const refreshRetainedDemand = () => {
+      const next = currentRetainedDemand();
+      if (next === retainedDemand) return;
+      retainedDemand = next;
+      onRetentionChange(next);
+    };
     const setLeader = (nextLeader, seenAt = now(), nextLeaderTerm = "") => {
       const normalized = normalizeId(nextLeader);
       const normalizedTerm = normalized ? normalizeId(nextLeaderTerm) : "";
@@ -1361,7 +1593,7 @@
       role = nextRole;
       onRoleChange(role === "leader", role);
     };
-    const announcePresence = () => post({ kind: "presence", active });
+    const announcePresence = () => post({ kind: "presence", active, retained });
     const announceLeader = () => {
       if (role !== "leader" || leader !== tabId || !leaderTerm) return false;
       leaderSeenAt = now();
@@ -1477,6 +1709,7 @@
         if (leader === sender && normalizeId(message.leaderTerm) !== leaderTerm) return;
         peers.delete(sender);
         refreshDemand();
+        refreshRetainedDemand();
         if (leader === sender) {
           setLeader("");
           scheduleElection(0);
@@ -1485,9 +1718,13 @@
       }
       const peer = peers.get(sender) || { active: false, seenAt: 0 };
       peer.seenAt = seenAt;
-      if (message.kind === "presence") peer.active = message.active === true;
+      if (message.kind === "presence") {
+        peer.active = message.active === true;
+        peer.retained = message.retained === true;
+      }
       peers.set(sender, peer);
       refreshDemand();
+      refreshRetainedDemand();
       if (message.kind === "presence" && role === "leader") {
         announceLeader();
         return;
@@ -1538,9 +1775,11 @@
       const cutoff = now() - leaderTimeoutMs;
       for (const [peerId, peer] of peers) if (peer.seenAt < cutoff) peers.delete(peerId);
       refreshDemand();
+      refreshRetainedDemand();
       if (role === "leader") {
         announcePresence();
-        if (!demand && idleUntil && now() >= idleUntil) return resign();
+        // Retention keeps the established owner available without starting a background election or reconnect.
+        if (!demand && !retainedDemand && idleUntil && now() >= idleUntil) return resign();
         announceLeader();
         return;
       }
@@ -1575,8 +1814,10 @@
       setRole("follower");
       setLeader("");
       demand = false;
+      retained = false;
       idleUntil = 0;
       scope = nextScope;
+      refreshRetainedDemand();
       if (scope) {
         announcePresence();
         refreshDemand();
@@ -1593,6 +1834,13 @@
       announcePresence();
       refreshDemand();
       if (active && !leader) scheduleElection();
+    };
+    const setRetained = (value) => {
+      const next = value === true && !!scope && !closed;
+      if (next === retained) return;
+      retained = next;
+      announcePresence();
+      refreshRetainedDemand();
     };
     const request = (requestType, payload = {}, timeout = requestTimeoutMs) => {
       if (containsSecretField(payload)) return Promise.reject(new Error("Secrets cannot be sent between Warbuddy tabs"));
@@ -1643,6 +1891,7 @@
       peers.clear();
       setRole("follower");
       setLeader("");
+      refreshRetainedDemand();
     };
 
     return Object.freeze({
@@ -1650,10 +1899,12 @@
       tabId,
       setScope,
       setActive,
+      setRetained,
       isLeader: () => role === "leader",
       hasLeader: () => !!leader && now() - leaderSeenAt <= leaderTimeoutMs,
       leaderId: () => leader,
       hasDemand: () => currentDemand(),
+      hasRetainedDemand: () => currentRetainedDemand(),
       shouldOwnTransport: () => role === "leader" && (currentDemand() || (idleUntil > 0 && now() < idleUntil)),
       broadcast(dataType, payload) {
         if (role !== "leader" || containsSecretField(payload)) return false;
@@ -1668,6 +1919,7 @@
         leaderId: leader,
         active,
         demand: currentDemand(),
+        retainedDemand: currentRetainedDemand(),
         peerCount: peers.size,
         scope: scope ? "set" : "unset",
       }),
@@ -1681,10 +1933,11 @@
   "use strict";
 
   const core = globalThis.WarbuddyCore;
-  if (!core) return;
+  const warAlerts = globalThis.WarbuddyAlerts;
+  if (!core || !warAlerts) return;
 
   const BACKEND_BASE_URL = "https://backend.grusmedia.no";
-  const SCRIPT_VERSION = "0.1.77";
+  const SCRIPT_VERSION = "0.1.78";
   const MEDOUT_URL = "https://askelads.grusmedia.no/medout-buddies";
   const PANEL_ID = "warbuddy-panel";
   const KEY_STORAGE = "warbuddy_api_key";
@@ -1692,6 +1945,7 @@
   const SETUP_DISMISSED_STORAGE = "warbuddy_setup_dismissed";
   const FOCUS_STORAGE = "warbuddy_focus_mode";
   const NOTIFICATION_STORAGE = "warbuddy_notifications";
+  const ALERT_STORAGE = "warbuddy_alert_sounds";
   const TARGET_GROUP_STORAGE = "warbuddy_target_groups";
   const ROSTER_CONTROLS_STORAGE = "warbuddy_roster_controls_open";
   const ROSTER_FILTER_STORAGE = "warbuddy_roster_filter";
@@ -1822,6 +2076,8 @@
     rosters: new Map(),
     factionNames: new Map(),
     scores: new Map(),
+    alertScoreDataAt: 0,
+    alertDibsDataAt: 0,
     settings: null,
     retaliation: { attacks: [] },
     loadouts: new Map(),
@@ -1896,6 +2152,18 @@
   };
 
   let tabBroker = null;
+  let alertSettings = warAlerts.normalizeSettings();
+  let alertPlayerId = "";
+  let alertAudio = null;
+  let alertAudioReady = false;
+  let alertAudioUnlocked = false;
+  let alertUnlocking = null;
+  let alertStatus = "";
+  let alertTimer = 0;
+  let playingAlerts = false;
+  let soundTracker = warAlerts.createAlertTracker();
+  let socketAlertMode = false;
+  let socketAlertModePending = null;
 
   const notificationKinds = ["landing", "hospital", "attackable", "retaliation"];
   try {
@@ -1951,6 +2219,8 @@
     #${PANEL_ID} .wc-chain-side { color:#a1a1aa; font-size:9px; font-weight:700; text-transform:uppercase; }
     #${PANEL_ID} .wc-roster-chain.wait, #${PANEL_ID} .wc-chain.wait { color:#fbbf24; }
     #${PANEL_ID} .wc-roster-chain.urgent, #${PANEL_ID} .wc-chain.urgent { color:#f87171; }
+    #${ROSTER_CONTEXT_ID} .wc-roster-chain { font-weight:700; white-space:nowrap; }
+    #${ROSTER_CONTEXT_ID} .wc-roster-chain.urgent { color:#f87171; }
     #${PANEL_ID} .wc-roster-controls { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px; border:1px solid #3f3f46; border-radius:4px; background:#18181b; }
     #${PANEL_ID} .wc-roster-filters { display:flex; min-width:0; flex-wrap:wrap; gap:4px; }
     #${PANEL_ID} .wc-roster-filter { border:1px solid #52525b; border-radius:3px; background:#27272a; color:#d4d4d8; padding:4px 7px; font:inherit; font-weight:700; cursor:pointer; }
@@ -2174,6 +2444,12 @@
     #${PANEL_ID} .wc-loadout-label { color:#71717a; font-weight:700; }
     #${PANEL_ID} .wc-loadout-value { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #${PANEL_ID} .wc-options { display:grid; grid-template-columns:1fr 1fr; gap:5px; padding:0 6px 6px; }
+    #${PANEL_ID} .wc-sound-settings { min-width:0; margin:0 6px 6px; padding:0 6px 5px; border:1px solid #3f3f46; border-radius:4px; }
+    #${PANEL_ID} .wc-sound-row { display:flex; align-items:center; justify-content:space-between; gap:5px; margin-top:5px; }
+    #${PANEL_ID} .wc-sound-row .wc-button { flex:none; }
+    #${PANEL_ID} .wc-sound-hint { color:#a1a1aa; font-size:11px; }
+    #${PANEL_ID} .wc-sound-settings select, #${PANEL_ID} .wc-sound-settings input[type=number] { width:auto; color:inherit; border:1px solid #52525b; background:#27272a; border-radius:3px; padding:2px 3px; font:inherit; }
+    #${PANEL_ID} .wc-sound-settings input[type=number] { width:4em; }
     #${PANEL_ID} .wc-option { display:flex; align-items:center; gap:5px; color:#d4d4d8; }
     #${PANEL_ID} .wc-option input { margin:0; accent-color:#10b981; }
     #${PANEL_ID} .wc-display-setting { padding:0 6px 6px; }
@@ -2305,7 +2581,7 @@
   const transportIsLive = () => state.phase === "connected" || state.phase === "fallback";
   const sharedBrokerEnabled = () => tabBroker?.enabled === true;
   const shouldRunOwnedTransport = () => sharedBrokerEnabled()
-    ? tabBroker.shouldOwnTransport()
+    ? tabBroker.isLeader() && tabBroker.hasDemand() && isOnline()
     : isForeground();
   const localSessionNeedsRefresh = () => {
     if (!isForeground()) return false;
@@ -2377,6 +2653,176 @@
     }
     state.notificationKeys = nextKeys;
   };
+
+  function loadAlertPreferences(playerId) {
+    if (playerId === alertPlayerId) return;
+    alertPlayerId = playerId;
+    try {
+      alertSettings = warAlerts.normalizeSettings(JSON.parse(storage.get(`${ALERT_STORAGE}:${playerId}`, "null")));
+    } catch {
+      alertSettings = warAlerts.normalizeSettings();
+    }
+    alertStatus = "";
+  }
+
+  function enabledAlertSounds() {
+    return alertSettings.chain || alertSettings.bonus || (alertSettings.dibs && core.dibsFeatureEnabled(state.settings));
+  }
+
+  function canRetainAlertSocket() {
+    return document.visibilityState === "hidden" && state.active && hasWarbuddySurface()
+      && !isTornPda && isOnline() && !!state.session && alertAudioUnlocked && enabledAlertSounds()
+      && state.settings?.enabled !== false && socketIsOpen()
+      && (directSocketIsOpen() || (sharedBrokerEnabled() && tabBroker.hasLeader()));
+  }
+
+  function syncSocketAlertMode() {
+    if (!directSocketIsOpen() || socketAlertModePending) return;
+    const retained = sharedBrokerEnabled() ? tabBroker.hasRetainedDemand() : canRetainAlertSocket();
+    const foreground = isForeground() || (sharedBrokerEnabled() && tabBroker.hasDemand());
+    if (!foreground && !retained && socketAlertMode) {
+      closeOwnedTransport("No background alerts");
+      state.phase = "paused";
+      publishSharedTransport();
+      return;
+    }
+    const enabled = !foreground && retained;
+    if (enabled === socketAlertMode) return;
+    const socket = state.socket;
+    socketAlertModePending = socket;
+    requestDirectSocketAction("war_companion:set_alert_mode", { enabled }, 3_000).then(result => {
+      if (socket !== state.socket) return;
+      if (result?.enabled !== enabled) throw new Error("Background alert mode is unavailable");
+      socketAlertMode = enabled;
+      checkAlertSounds();
+    }).catch(() => {
+      if (socket !== state.socket) return;
+      // Older gateways can continue serving foreground clients.
+      if (enabled && shouldRunOwnedTransport()) return;
+      closeOwnedTransport("Background alert mode is unavailable");
+      state.phase = "paused";
+      tabBroker?.setRetained(false);
+      publishSharedTransport();
+      if (shouldRunOwnedTransport()) void ensureConnected();
+    }).finally(() => {
+      if (socketAlertModePending !== socket) return;
+      socketAlertModePending = null;
+      syncSocketAlertMode();
+    });
+  }
+
+  function pendingAlertSounds(now) {
+    if (!alertAudioReady || !state.active || !hasWarbuddySurface() || !state.clockReady
+      || !isOnline() || !enabledAlertSounds() || state.settings?.enabled === false || !transportIsLive()) return [];
+    const live = socketIsOpen() && (directSocketIsOpen() || (sharedBrokerEnabled() && tabBroker.hasLeader()));
+    if (!live && (!isForeground() || state.phase !== "fallback" || dataIsStale())) return [];
+    const factionId = String(state.session?.factionId || "");
+    const enemyFactionId = currentEnemyFactionId();
+    const roster = state.rosters.get(enemyFactionId);
+    return soundTracker.pending({
+      playerId: alertPlayerId,
+      factionId,
+      now,
+      settings: alertSettings,
+      alliedScore: !live || state.alertScoreDataAt >= state.socketOpenedAt ? core.scoreForFaction(state.scores, factionId) : undefined,
+      dibs: core.dibsFeatureEnabled(state.settings) && (!live || state.alertDibsDataAt >= state.socketOpenedAt)
+        ? state.dibs : undefined,
+      enemyMembers: rosterIsFresh(enemyFactionId) && !roster?.needsSnapshot ? roster?.members : [],
+      rosterSampledAt: { [enemyFactionId]: roster?.sampledAt || 0 },
+    });
+  }
+
+  function checkAlertSounds() {
+    clearTimeout(alertTimer);
+    alertTimer = 0;
+    const now = trustedNowMs();
+    let nextAt = Infinity;
+    let due = false;
+    for (const alert of pendingAlertSounds(now)) {
+      if (alert.at > now) nextAt = Math.min(nextAt, alert.at);
+      else due = true;
+    }
+    if (Number.isFinite(nextAt)) alertTimer = setTimeout(checkAlertSounds, Math.max(1, Math.ceil(nextAt - now)));
+    if (due && !playingAlerts) void playDueAlertSounds();
+  }
+
+  async function playDueAlertSounds() {
+    playingAlerts = true;
+    const playerId = alertPlayerId;
+    const factionId = String(state.session?.factionId || "");
+    const key = `${ALERT_STORAGE}:played:${playerId}:${factionId}`;
+    const play = () => {
+      if (playerId !== alertPlayerId || factionId !== String(state.session?.factionId || "")) return;
+      const now = trustedNowMs();
+      let played = [];
+      try {
+        const saved = JSON.parse(storage.get(key, "[]"));
+        if (Array.isArray(saved)) played = saved.filter(entry => Array.isArray(entry) && entry[1] > now);
+      } catch { /* Local storage may be unavailable in some hosts. */ }
+      const heard = new Map(played);
+      let delay = 0;
+      for (const alert of pendingAlertSounds(now)) {
+        if (alert.at > now || now + delay * 1_000 >= alert.expiresAt) continue;
+        if (heard.has(alert.key)) {
+          soundTracker.markPlayed(alert.key);
+          continue;
+        }
+        if (!alertAudio?.play(alert.kind, alertSettings.volume, delay)) continue;
+        soundTracker.markPlayed(alert.key);
+        heard.set(alert.key, alert.expiresAt);
+        delay += 0.55;
+      }
+      if (delay) {
+        try { storage.set(key, JSON.stringify(Array.from(heard).slice(-128))); } catch { /* A tab still remembers its own cues. */ }
+      }
+    };
+    try {
+      // The lock lets a shared connection serve multiple tabs without replaying the same cue.
+      if (globalThis.navigator?.locks?.request) await globalThis.navigator.locks.request(key, play);
+      else play();
+    } catch { /* Audio may be interrupted by the browser. */ }
+    finally { playingAlerts = false; }
+  }
+
+  function setAlertAudioReady(ready) {
+    alertAudioReady = ready;
+    if (ready) alertAudioUnlocked = true;
+    checkAlertSounds();
+    scheduleRender();
+  }
+
+  function unlockAlertAudio() {
+    alertAudio ??= new warAlerts.SynthAudio(setAlertAudioReady);
+    alertUnlocking ??= alertAudio.unlock().then(ready => {
+      setAlertAudioReady(ready);
+      return ready;
+    }).finally(() => { alertUnlocking = null; });
+    return alertUnlocking;
+  }
+
+  function armAlertAudio() {
+    if (alertAudioReady || !alertPlayerId || !isForeground() || !enabledAlertSounds()) return;
+    void unlockAlertAudio();
+  }
+
+  async function testAlertAudio(kind) {
+    if (!warAlerts.soundOptions.some(option => option.id === kind)) return;
+    alertStatus = await unlockAlertAudio() && alertAudio?.play(kind, alertSettings.volume)
+      ? "Test sound played" : "Check this browser’s sound permissions.";
+    scheduleRender();
+  }
+
+  function updateAlertSettings(next) {
+    if (!alertPlayerId) return;
+    if (warAlerts.soundOptions.some(({ id }) => alertSettings[id] && !next[id])) alertAudio?.silence();
+    alertSettings = warAlerts.normalizeSettings(next);
+    alertStatus = "";
+    try { storage.set(`${ALERT_STORAGE}:${alertPlayerId}`, JSON.stringify(alertSettings)); } catch { /* Keep the current settings for this tab. */ }
+    armAlertAudio();
+    syncForegroundState();
+    checkAlertSounds();
+    scheduleRender();
+  }
   const resetPersonalTargets = () => {
     state.targetsOpen = false;
     state.targetDraft = [];
@@ -2404,6 +2850,11 @@
     state.rosters.clear();
     state.factionNames.clear();
     state.scores.clear();
+    state.alertScoreDataAt = 0;
+    state.alertDibsDataAt = 0;
+    soundTracker = warAlerts.createAlertTracker();
+    alertAudio?.silence();
+    clearTimeout(alertTimer);
     state.settings = null;
     state.retaliation = { attacks: [] };
     state.loadouts.clear();
@@ -2480,6 +2931,7 @@
       onRoleChange: handleTabBrokerRoleChange,
       onLeaderChange: handleTabBrokerLeaderChange,
       onDemandChange: handleTabBrokerDemandChange,
+      onRetentionChange: syncSocketAlertMode,
       onData: handleTabBrokerData,
       onRequest: handleTabBrokerRequest,
     });
@@ -2504,11 +2956,13 @@
     const factionId = String(state.session?.factionId || "");
     const playerId = String(state.session?.playerId || "");
     tabBroker.setScope(factionId && playerId ? factionId + ":" + playerId : "");
+    tabBroker.setRetained(!!getStoredKey() && !state.authTerminal && canRetainAlertSocket());
     tabBroker.setActive(!!getStoredKey() && !state.authTerminal && isForeground());
   }
 
   function releaseTabBrokerIdentity() {
     if (!sharedBrokerEnabled()) return;
+    tabBroker.setRetained(false);
     tabBroker.setActive(false);
     tabBroker.setScope("");
     state.sharedSocketOpen = false;
@@ -2531,16 +2985,19 @@
   }
 
   function handleTabBrokerLeaderChange(leaderId, isSelf) {
-    if (isSelf || !leaderId) return;
+    if (isSelf) return;
     if (state.socket) closeOwnedTransport("Shared connection transferred");
     state.sharedSocketOpen = false;
     state.sharedTransportPhase = "";
-    if (isForeground()) requestSharedState();
+    tabBroker?.setRetained(false);
+    checkAlertSounds();
+    if (leaderId && isForeground()) requestSharedState();
   }
 
   function handleTabBrokerDemandChange(hasDemand) {
     if (!sharedBrokerEnabled() || !tabBroker.isLeader()) return;
-    if (hasDemand || tabBroker.shouldOwnTransport()) void ensureConnected();
+    syncSocketAlertMode();
+    if (hasDemand) void ensureConnected();
   }
 
   function requestSharedState(retryStale = true) {
@@ -3113,8 +3570,9 @@
   function applyCompanionSession(session) {
     const previousFactionId = String(state.session?.factionId || "");
     const nextFactionId = String(session?.factionId || "");
-    if (previousFactionId && nextFactionId && previousFactionId !== nextFactionId) clearLiveFactionData();
+    if (state.session && (previousFactionId !== nextFactionId || String(state.session.playerId) !== String(session.playerId))) clearLiveFactionData();
     state.session = session;
+    loadAlertPreferences(String(session.playerId || ""));
     if (session.factionId && session.factionName) {
       state.factionNames.set(String(session.factionId), String(session.factionName));
     }
@@ -3244,6 +3702,7 @@
   }
 
   function maybeLoadEnemyLoadouts() {
+    if (!isForeground()) return;
     const enemyFactionId = currentEnemyFactionId();
     if (!enemyFactionId || !socketIsOpen() || state.settings?.enabled === false) return;
     if (state.loadouts.has(enemyFactionId)) return;
@@ -3272,6 +3731,8 @@
     const socket = state.socket;
     state.socket = null;
     state.socketOpenedAt = 0;
+    socketAlertMode = false;
+    socketAlertModePending = null;
     rejectSocketRequests(message);
     if (socket && socket.readyState < WebSocket.CLOSING) {
       socket.close(1000, "Paused");
@@ -3286,6 +3747,9 @@
     clearSocketConnectTimer();
     state.socket = null;
     state.socketOpenedAt = 0;
+    socketAlertMode = false;
+    socketAlertModePending = null;
+    tabBroker?.setRetained(false);
     rejectSocketRequests(reason);
     state.lastSocketClose = {
       code: 1006,
@@ -3335,6 +3799,7 @@
   }
 
   function requestRosterSnapshot() {
+    if (!isForeground() && !shouldRunOwnedTransport()) return;
     if (directSocketIsOpen()) {
       requestDirectRosterSnapshot();
       return;
@@ -3504,19 +3969,30 @@
       }
     }
     if (topic === "score") {
+      const ownId = String(state.session?.factionId || "");
       const values = Array.isArray(payload) ? payload : Array.isArray(payload?.scores) ? payload.scores : [payload];
       for (const score of values) {
         const factionId = String(score?.factionId || score?.faction_id || "");
         if (factionId) state.scores.set(factionId, score);
+        if (factionId && factionId === ownId) state.alertScoreDataAt = state.lastLiveDataAt;
       }
+      observeAlliedChain();
       if (state.medoutPendingPlan && core.medoutPlanMatches(state.medoutPendingPlan, medoutScope())) {
         const pendingPlan = state.medoutPendingPlan; state.medoutPendingPlan = null;
         applyMedoutSnapshot(pendingPlan);
       }
     }
     if (topic === "retaliation") state.retaliation = payload || { attacks: [] };
-    if (topic === "war_dibs") applyDibsSnapshot(payload, { source: dibsSource });
+    if (topic === "war_dibs") {
+      applyDibsSnapshot(payload, { source: dibsSource });
+      state.alertDibsDataAt = state.lastLiveDataAt;
+    }
     if (topic === "war_medout") applyMedoutSnapshot(payload);
+    if (["score", "war_dibs", "war_tracker", "war_tracker_settings"].includes(topic)) checkAlertSounds();
+    if (topic === "war_tracker_settings" && document.visibilityState === "hidden") {
+      if (sharedBrokerEnabled()) tabBroker.setRetained(canRetainAlertSocket());
+      else syncSocketAlertMode();
+    }
     scheduleRender();
     setTimeout(() => {
       maybeLoadEnemyLoadouts();
@@ -3564,12 +4040,13 @@
     state.rosterDataAt = rosterDataAt;
     state.factionNames = factionNames;
     state.scores = scores;
+    observeAlliedChain();
     state.retaliation = snapshot?.retaliation || { attacks: [] };
     applyDibsSnapshot(snapshot?.dibs, { source: "fallback-hydration" });
     state.fallbackRevision = String(snapshot?.revision || "");
     state.fallbackUnchangedCount = 0;
     scheduleRender();
-    setTimeout(evaluateNotifications, 0);
+    setTimeout(() => { evaluateNotifications(); checkAlertSounds(); }, 0);
   }
 
   function markFallbackSnapshotUnchanged(snapshot) {
@@ -3603,6 +4080,8 @@
       rosters: Array.from(state.rosters.entries()),
       factionNames: Array.from(state.factionNames.entries()),
       scores: Array.from(state.scores.entries()),
+      alertScoreDataAt: state.alertScoreDataAt,
+      alertDibsDataAt: state.alertDibsDataAt,
       retaliation: state.retaliation,
       loadouts: Array.from(state.loadouts.entries()),
       dibs: state.dibs,
@@ -3624,6 +4103,7 @@
     const phase = String(payload.phase || "");
     state.sharedSocketOpen = payload.socketOpen === true && phase === "connected";
     if (!state.sharedSocketOpen) {
+      tabBroker?.setRetained(false);
       if (state.medoutSynced || state.medoutPendingPlan) state.medoutApplicationSequence += 1;
       state.medoutSynced = false; state.medoutPendingPlan = null;
     }
@@ -3650,6 +4130,9 @@
     state.rosters = new Map(Array.isArray(payload.rosters) ? payload.rosters : []);
     state.factionNames = new Map(Array.isArray(payload.factionNames) ? payload.factionNames : []);
     state.scores = new Map(Array.isArray(payload.scores) ? payload.scores : []);
+    state.alertScoreDataAt = Number(payload.alertScoreDataAt || 0);
+    state.alertDibsDataAt = Number(payload.alertDibsDataAt || 0);
+    observeAlliedChain();
     state.retaliation = payload.retaliation || { attacks: [] };
     state.loadouts = new Map(Array.isArray(payload.loadouts) ? payload.loadouts : []);
     applyDibsSnapshot(payload.dibs, { source: "shared-hydration" });
@@ -3664,6 +4147,7 @@
     setTimeout(() => {
       maybeLoadEnemyLoadouts();
       evaluateNotifications();
+      checkAlertSounds();
     }, 0);
     return true;
   }
@@ -3813,11 +4297,11 @@
         tabBroker.broadcast("event", { topic: String(message.topic), payload: message.payload, serverTime: envelopeServerTime });
       }
     }
-    if (message?.type === "response" && message.id && state.socketRequests.has(String(message.id))) {
+    if ((message?.type === "response" || message?.type === "error") && message.id && state.socketRequests.has(String(message.id))) {
       const request = state.socketRequests.get(String(message.id));
       state.socketRequests.delete(String(message.id));
       clearTimeout(request.timer);
-      if (message.success === false || message.error) {
+      if (message.type === "error" || message.success === false || message.error) {
         request.reject(new Error(message?.error?.error || message?.error?.message || "Live request failed"));
       } else {
         request.resolve(message.payload);
@@ -3858,8 +4342,7 @@
   async function ensureConnected() {
     if (!getStoredKey() || state.authTerminal) return;
     syncTabBrokerNonce();
-    const canAuthenticate = isForeground()
-      || (sharedBrokerEnabled() && tabBroker.isLeader() && tabBroker.shouldOwnTransport());
+    const canAuthenticate = isForeground() || shouldRunOwnedTransport();
     if (!canAuthenticate) return;
     if (state.socket && [WebSocket.OPEN, WebSocket.CONNECTING].includes(state.socket.readyState)) return;
     try {
@@ -3898,6 +4381,12 @@
       }, SOCKET_CONNECT_TIMEOUT_MS);
       socket.addEventListener("open", () => {
         if (socket !== state.socket) return;
+        if (!shouldRunOwnedTransport()) {
+          closeOwnedTransport("Paused");
+          state.phase = "paused";
+          publishSharedTransport();
+          return;
+        }
         clearSocketConnectTimer();
         stopFallbackPolling();
         state.phase = "connected";
@@ -3936,6 +4425,9 @@
         clearSocketConnectTimer();
         state.socket = null;
         state.socketOpenedAt = 0;
+        socketAlertMode = false;
+        socketAlertModePending = null;
+        tabBroker?.setRetained(false);
         rejectSocketRequests();
         state.lastSocketClose = {
           code: Number(event.code || 1006),
@@ -4033,8 +4525,15 @@
 
   function pauseLocalConnectionDemand() {
     if (sharedBrokerEnabled()) {
+      tabBroker.setRetained(canRetainAlertSocket());
       tabBroker.setActive(false);
-      if (tabBroker.shouldOwnTransport()) return true;
+      if (tabBroker.hasRetainedDemand() || tabBroker.shouldOwnTransport()) {
+        syncSocketAlertMode();
+        return true;
+      }
+    } else if (canRetainAlertSocket()) {
+      syncSocketAlertMode();
+      return true;
     }
     closeOwnedTransport("Paused");
     return false;
@@ -4049,13 +4548,16 @@
         state.phase = getStoredKey() ? "paused" : "idle";
         publishSharedTransport();
       }
+      checkAlertSounds();
       return;
     }
     if (isForeground()) {
       syncTabBrokerIdentity();
+      syncSocketAlertMode();
       if (getStoredKey() && !state.authTerminal) startTicker();
       else stopTicker();
       ensureConnected();
+      checkAlertSounds();
       return;
     }
     stopTicker();
@@ -4066,6 +4568,7 @@
     }
     cancelScheduledRender();
     scheduleRender();
+    checkAlertSounds();
   }
 
   function sessionView() {
@@ -4092,6 +4595,32 @@
     const retaliation = core.activeRetaliations(state.retaliation, Math.floor(state.nowMs / 1000));
     const focusItems = core.buildFocusQueue({ actions, retaliations: retaliation, limit: 3 });
     return { ownFactionId, ownFactionName, enemyFactionId, enemyFactionName, ownRoster, enemyRoster, alliedScore, enemyScore, actions, retaliation, focusItems, dibs: state.dibs, actionQueueEnabled };
+  }
+
+  function observeAlliedChain() {
+    const factionId = String(state.session?.factionId || "");
+    if (!state.clockReady) return;
+    return soundTracker.chainSummary({ factionId, alliedScore: core.scoreForFaction(state.scores, factionId), now: trustedNowMs() });
+  }
+
+  function alliedChainPresentation() {
+    const chain = observeAlliedChain();
+    if (!chain || state.settings?.enabled === false) return { active: false };
+    const timer = chain.secondsLeft === undefined ? "" : ` ${Math.floor(chain.secondsLeft / 60)}:${String(chain.secondsLeft % 60).padStart(2, "0")}`;
+    const bonus = chain.hitsToBonus === undefined ? "" : ` · ${chain.hitsToBonus} to bonus`;
+    const tone = chain.secondsLeft !== undefined && chain.secondsLeft <= alertSettings.chainSeconds ? "urgent" : "live";
+    return { active: true, compact: `C${chain.hits}${timer}${bonus}`, tone, label: `Chain ${chain.hits}${timer}${bonus ? ` · ${chain.hitsToBonus} hits to next bonus` : ""}` };
+  }
+
+  function soundSettingsMarkup(chainSeconds = alertSettings.chainSeconds) {
+    if (!alertPlayerId) return "";
+    const readiness = alertStatus || (alertAudioReady ? "Sound ready" : "Test a sound to enable audio.");
+    const rows = warAlerts.soundOptions.map(({ id, name, description, testLabel }) =>
+      `<div class="wc-sound-row"><label class="wc-option"><input type="checkbox" data-sound-kind="${id}" data-focus-key="sound-${id}"${alertSettings[id] ? " checked" : ""}><span>${name}${description ? `<br><span class="wc-sound-hint">${description}</span>` : ""}</span></label><button type="button" class="wc-button" data-test-sound="${id}" data-focus-key="test-sound-${id}" aria-label="Test ${name} sound">${testLabel}</button></div>`
+      + (id === "chain" ? `<label class="wc-option">Warn at <input type="number" min="${warAlerts.minimumChainSeconds}" max="${warAlerts.maximumChainSeconds}" inputmode="numeric" data-field="alert-chain-seconds" value="${escapeHtml(chainSeconds)}"> seconds left</label>` : "")
+    ).join("");
+    const volumes = ["low", "medium", "high"].map(volume => `<option value="${volume}"${volume === alertSettings.volume ? " selected" : ""}>${volume[0].toUpperCase() + volume.slice(1)}</option>`).join("");
+    return `<fieldset class="wc-sound-settings"><legend>Alert sounds</legend><div class="wc-sound-row"><span class="wc-sound-hint" role="status">${escapeHtml(readiness)}</span><label>Volume <select data-field="alert-volume">${volumes}</select></label></div>${rows}<div class="wc-sound-hint">${isTornPda ? "Keep Warbuddy in view for live sounds." : "Keep this Torn tab open for background alerts."}</div></fieldset>`;
   }
 
   const statusView = () => {
@@ -4649,6 +5178,36 @@
       : result ? result.winnerPlayerId === playerId ? `You won Dibs on ${result.targetMemberName}`
         : `${result.targetMemberName}: ${result.winnerPlayerName || "cancelled"}${entry?.ticketChange ? ` · +${entry.ticketChange} ticket(s)` : ""}` : "Use the hand beside a target to enter";
     return `<div class="wc-section"><div class="wc-section-title"><span>Dibs lottery · ${Number(policy.baseTickets)} base + ${bank} earned tickets</span></div><div class="wc-item-detail">${escapeHtml(outcome)}</div></div>`;
+  }
+
+  function personalDibsMarkup(view) {
+    const dibs = view.dibs;
+    const playerId = String(state.session?.playerId || "");
+    if (!core.dibsFeatureEnabled(state.settings) || !playerId || !view.ownFactionId
+      || String(dibs?.factionId || "") !== view.ownFactionId || dibs.available === false) return "";
+    const claim = dibs.claims?.find(candidate => !candidate.releasedAt && String(candidate.claimedByPlayerId) === playerId
+      && (!state.clockReady || core.toTimestampMs(candidate.expiresAt) > state.nowMs));
+    const draw = claim ? undefined : dibs.draws?.find(candidate => candidate.entrants?.some(entrant => String(entrant.playerId) === playerId));
+    const target = claim || draw;
+    const memberId = Number(target?.targetMemberId || 0);
+    if (!Number.isSafeInteger(memberId) || memberId <= 0) return "";
+
+    const name = target.targetMemberName || `Player ${memberId}`;
+    const deadline = core.toTimestampMs(claim ? claim.expiresAt : draw.closesAt);
+    const closing = !claim && state.clockReady && deadline > 0 && deadline <= state.nowMs;
+    const deadlineLabel = !state.clockReady ? "Syncing timers…" : closing ? "Drawing…" : deadline > 0
+      ? `${claim ? "Dibs expires in" : "Draw in"} ${core.duration(deadline - state.nowMs)}`
+      : claim ? "Dibs expiry unavailable" : "Draw time unavailable";
+    const member = view.enemyRoster.find(candidate => Number(candidate.member_id) === memberId
+      && (!claim || String(candidate.faction_id) === String(claim.targetFactionId)));
+    const availability = state.clockReady && member ? core.memberAvailability(member, state.nowMs) : null;
+    const hospitalLabel = availability?.state === "hospital" ? !availability.until ? "Hospital time unavailable"
+      : availability.until > state.nowMs ? `Hospital ${core.duration(availability.until - state.nowMs)}` : "Awaiting release confirmation" : "";
+    const href = claim ? core.attackUrl(memberId) : `https://www.torn.com/profiles.php?XID=${memberId}`;
+    const busy = state.dibsBusyTargetId === memberId && state.dibsBusyAction === "release";
+    const disabled = closing || !isOnline() || state.authTerminal || state.keySaving || state.targetsSaving
+      || state.targetQuickBusyId || state.dibsBusyTargetId || state.medoutBusyTargetId;
+    return `<section class="wc-section" aria-label="My Dibs"><div class="wc-item"><div class="wc-item-text"><div class="wc-item-title" title="${escapeHtml(name)}">My Dibs · ${escapeHtml(name)}</div>${hospitalLabel ? `<div class="wc-item-detail" title="${escapeHtml(hospitalLabel)}">${escapeHtml(hospitalLabel)}</div>` : ""}<div class="wc-item-detail" title="${escapeHtml(deadlineLabel)}">${escapeHtml(deadlineLabel)}</div></div><div class="wc-item-actions"><a class="wc-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" aria-label="${claim ? "Open target" : "Open profile"}">Open</a><button type="button" class="wc-button" data-dibs-action="release" data-dibs-target="${memberId}" data-dibs-instance="my-dibs-${memberId}" data-focus-key="my-dibs-release-${memberId}"${disabled ? " disabled" : ""}>${busy ? "Releasing…" : claim ? "Release &amp; unwatch" : "Leave draw"}</button></div></div></section>`;
   }
 
   function attackLinkMarkup(url, targetMemberId, actionLabel, view, emphasized = false, knownClaim) {
@@ -5515,7 +6074,7 @@
       .map((action) => Number(action?.memberId || 0))
       .filter((memberId) => Number.isSafeInteger(memberId) && memberId > 0)).size;
     const retaliationCount = Array.isArray(view.retaliation) ? view.retaliation.length : 0;
-    return `<summary><span class="wc-native-roster-chevron" aria-hidden="true">&#9654;</span><span class="wc-native-brand" title="Warbuddy · ${escapeHtml(status.label)}">Warbuddy</span><span class="wc-native-beta">Beta</span>${matchupLabel ? `<span class="wc-native-roster-matchup" title="${escapeHtml(matchupLabel)}">${escapeHtml(matchupLabel)}</span>` : ""}<span class="wc-native-roster-status"><span class="wc-dot ${status.tone}"></span><span class="wc-native-roster-status-label">${escapeHtml(label)}</span></span><span class="wc-native-roster-counts"><span>Watched ${watchedCount}</span><span>Queue ${actionableCount}</span><span>Retals ${retaliationCount}</span></span></summary><div id="${INTEGRATED_HOST_ID}" class="wc-native-roster-panel-host"></div>`;
+    return `<summary><span class="wc-native-roster-chevron" aria-hidden="true">&#9654;</span><span class="wc-native-brand" title="Warbuddy · ${escapeHtml(status.label)}">Warbuddy</span><span class="wc-native-beta">Beta</span>${matchupLabel ? `<span class="wc-native-roster-matchup" title="${escapeHtml(matchupLabel)}">${escapeHtml(matchupLabel)}</span>` : ""}<span class="wc-native-roster-status"><span class="wc-dot ${status.tone}"></span><span class="wc-native-roster-status-label">${escapeHtml(label)}</span></span><span class="wc-native-roster-counts"><span class="wc-roster-chain" hidden></span><span>Watched ${watchedCount}</span><span>Queue ${actionableCount}</span><span>Retals ${retaliationCount}</span></span></summary><div id="${INTEGRATED_HOST_ID}" class="wc-native-roster-panel-host"></div>`;
   }
 
   function syncNativeRosterContext(view = sessionView()) {
@@ -5558,6 +6117,15 @@
       const panelHost = context.querySelector?.(`#${INTEGRATED_HOST_ID}`);
       if (retainedPanel && panelHost) panelHost.appendChild(retainedPanel);
       targetMarkupCache.set(context, markup);
+    }
+    const chainChip = context.querySelector?.(".wc-roster-chain");
+    if (chainChip) {
+      const chain = alliedChainPresentation();
+      chainChip.hidden = !chain.active;
+      const text = chain.compact || "";
+      if (chainChip.textContent !== text) chainChip.textContent = text;
+      chainChip.title = chain.label || "";
+      chainChip.classList.toggle("urgent", chain.tone === "urgent");
     }
     const open = state.rosterControlsOpen
       || (!getStoredKey() && String(storage.get(ROSTER_CONTROLS_STORAGE, "")) === "");
@@ -5719,7 +6287,7 @@
       ? `${ownFactionLabel} (${view.ownFactionId}) vs ${enemyFactionLabel} (${view.enemyFactionId})`
       : ownFactionLabel;
     const chainEntries = [
-      { side: "Us", faction: ownFactionLabel, chain: core.chainPresentation(view.alliedScore, state.nowMs) },
+      { side: "Us", faction: ownFactionLabel, chain: alliedChainPresentation() },
       { side: "Them", faction: enemyFactionLabel, chain: core.chainPresentation(view.enemyScore, state.nowMs) },
     ].filter((entry) => entry.chain.active);
     const chainMarkup = (className) => chainEntries.map(({ side, faction, chain }) => {
@@ -5779,8 +6347,9 @@
       ["native", "Native (default)"],
       ["floating", "Floating"],
     ].map(([value, label]) => `<button type="button" class="wc-display-mode${state.displayMode === value ? " active" : ""}" data-display-mode="${value}" aria-pressed="${state.displayMode === value ? "true" : "false"}">${label}</button>`).join("");
+    const editingChainSeconds = document.activeElement?.dataset?.field === "alert-chain-seconds" && panel.contains(document.activeElement);
     const optionsSection = savedKey
-      ? `<details data-section="options"${state.optionsOpen ? " open" : ""}><summary>Options</summary><div class="wc-display-setting"><div class="wc-display-label">Layout</div><div class="wc-display-modes" role="group" aria-label="Warbuddy layout">${displayModeOptions}</div></div><div class="wc-options"><label class="wc-option"><input type="checkbox" data-field="roster-dibs-buttons"${state.rosterDibsButtons ? " checked" : ""}>Dibs buttons on war roster rows</label>${notificationOptions}</div>${notificationSupported ? "" : `<div class="wc-privacy">Desktop notifications are not available in this userscript host.</div>`}</details>`
+      ? `<details data-section="options"${state.optionsOpen ? " open" : ""}><summary>Options</summary>${soundSettingsMarkup(editingChainSeconds ? document.activeElement.value : undefined)}<div class="wc-display-setting"><div class="wc-display-label">Layout</div><div class="wc-display-modes" role="group" aria-label="Warbuddy layout">${displayModeOptions}</div></div><div class="wc-options"><label class="wc-option"><input type="checkbox" data-field="roster-dibs-buttons"${state.rosterDibsButtons ? " checked" : ""}>Dibs buttons on war roster rows</label>${notificationOptions}</div>${notificationSupported ? "" : `<div class="wc-privacy">Desktop notifications are not available in this userscript host.</div>`}</details>`
       : "";
 
     const showKeyEditor = !savedKey || state.keyEditorOpen || state.authTerminal;
@@ -5788,7 +6357,7 @@
       ? `${state.keyEditorError ? `<div class="wc-error" role="alert">${escapeHtml(state.keyEditorError)}</div>` : ""}<div class="wc-row"><input class="wc-input wc-secret-input" data-field="api-key" data-focus-key="api-key" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore="true" data-protonpass-ignore="true" data-form-type="other" aria-label="Torn API key" placeholder="${savedKey ? "Replacement Torn API key" : "Torn API key"}" value="${escapeHtml(state.keyDraft)}"${state.keySaving ? " disabled" : ""}><button class="wc-button primary" data-action="connect"${state.keySaving || mutationBusy ? " disabled" : ""}>${state.keySaving ? "Checking..." : savedKey ? "Replace" : "Connect"}</button>${savedKey && !state.authTerminal ? `<button class="wc-button" data-action="cancel-key"${state.keySaving ? " disabled" : ""}>Cancel</button>` : ""}</div>`
       : "";
 
-    const panelBody = `${rosterControls}${dibsLotterySummary(view)}${medoutSummaryMarkup(view)}
+    const panelBody = `${rosterControls}${personalDibsMarkup(view)}${dibsLotterySummary(view)}${medoutSummaryMarkup(view)}
       ${visibleError ? `<div class="wc-error" role="alert">${escapeHtml(visibleError)}</div>` : ""}
       ${state.dibsError ? `<div class="wc-error" role="alert">${escapeHtml(state.dibsError)}</div>` : ""}
       ${state.targetQuickError ? `<div class="wc-error" role="alert">${escapeHtml(state.targetQuickError)}</div>` : ""}
@@ -5927,6 +6496,20 @@
         persistNotificationSettings();
       });
     });
+    panel.querySelectorAll("[data-sound-kind]").forEach(input => {
+      input.addEventListener("change", () => updateAlertSettings({ ...alertSettings, [input.dataset.soundKind]: input.checked }));
+    });
+    panel.querySelectorAll("[data-test-sound]").forEach(button => {
+      button.addEventListener("click", () => void testAlertAudio(button.dataset.testSound));
+    });
+    panel.querySelector('[data-field="alert-volume"]')?.addEventListener("change", (event) => {
+      updateAlertSettings({ ...alertSettings, volume: event.currentTarget.value });
+    });
+    panel.querySelector('[data-field="alert-chain-seconds"]')?.addEventListener("change", (event) => {
+      const input = event.currentTarget;
+      updateAlertSettings({ ...alertSettings, chainSeconds: Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : alertSettings.chainSeconds });
+      input.value = String(alertSettings.chainSeconds);
+    });
     panel.querySelector('[data-field="target-search"]')?.addEventListener("input", (event) => {
       state.targetSearch = String(event.currentTarget?.value || "");
       state.targetListScrollTop = 0;
@@ -6020,6 +6603,7 @@
     releaseTabBrokerIdentity();
     closeOwnedTransport("API key removed");
     state.session = null;
+    loadAlertPreferences("");
     state.token = "";
     state.lastCheckInAt = 0;
     state.lastCheckInAttemptAt = 0;
@@ -6149,6 +6733,7 @@
     state.pageObserver?.disconnect();
     state.observedBody = document.body;
     state.pageObserver = new MutationObserver((mutations = []) => {
+      if (document.visibilityState === "hidden") return;
       if (window.location.href !== state.lastPageHref) {
         syncPageActivation();
         return;
@@ -6340,6 +6925,8 @@
   }, 150);
 
   document.addEventListener("visibilitychange", syncVisibilityState);
+  document.addEventListener("pointerdown", armAlertAudio, { passive: true });
+  document.addEventListener("keydown", armAlertAudio);
   document.addEventListener("focusin", (event) => {
     const input = event.target;
     if (input?.matches?.("textarea.wc-medout-message") && input.closest?.(`#${PANEL_ID}, #${TARGET_CONTEXT_ID}, .${INLINE_TOOLS_CLASS}`)) input.select();
@@ -6393,6 +6980,11 @@
     if (state.overlayFrame) cancelAnimationFrame(state.overlayFrame);
     state.overlayFrame = 0;
     stopTicker();
+    clearTimeout(alertTimer);
+    alertAudio?.dispose();
+    alertAudio = null;
+    alertAudioReady = false;
+    alertAudioUnlocked = false;
     tabBroker?.close();
     tabBroker = null;
     closeOwnedTransport("Tab closed");

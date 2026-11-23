@@ -10,6 +10,13 @@ On your faction's frontend, open:
 - `/releases?tab=dibs` for the complete ticket-lottery player/admin guide.
 - `/releases?tab=changes` for product release notes.
 
+## 0.1.78
+
+- **My Dibs** shows your current target or draw with the remaining time and quick actions.
+- The allied chain shows its timer and how many hits remain until the next bonus.
+- **Options → Alert sounds** has a separate test and toggle for Dibs, chain warnings, and bonus hits. Dibs is on by default and sounds 10 seconds before your target leaves hospital. Set the chain warning time and choose Low, Medium, or High volume.
+- On desktop, unlock sound with a test or a click, then keep the Torn tab open. With the matching auth gateway update, background alerts receive existing tracker updates on an established connection without initiating Torn polling. Torn PDA's compatible connection supports foreground sounds.
+
 ## 0.1.77
 
 - Makes the Medout introduction's medical suggestion more casual and friendly.

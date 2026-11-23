@@ -926,24 +926,26 @@
   const applyRosterUpdate = (current, payload) => {
     const existing = current || { version: 0, members: [] };
     const version = Number(payload?.version || 0);
+    const sampledAt = toTimestampMs(payload?.sampledAt);
+    const newerSample = sampledAt > (existing.sampledAt || 0) ? { sampledAt } : {};
     if (payload?.mode === "freshness") {
       if (!current || existing.needsSnapshot || !version || existing.version !== version) {
         return { ...existing, needsSnapshot: true };
       }
-      return { ...existing, needsSnapshot: false };
+      return { ...existing, ...newerSample, needsSnapshot: false };
     }
     if (Array.isArray(payload?.members)) {
-      return { version, members: payload.members.slice(), needsSnapshot: false };
+      return { version, members: payload.members.slice(), ...(sampledAt ? { sampledAt } : {}), needsSnapshot: false };
     }
     if (existing.needsSnapshot) return { ...existing, needsSnapshot: true };
 
     const changed = Array.isArray(payload?.changedMembers) ? payload.changedMembers : [];
     const removed = new Set((payload?.removedMemberIds || []).map((id) => Number(id)));
-    if (!changed.length && !removed.size) return { ...existing, needsSnapshot: false };
     const baseVersion = Number(payload?.baseVersion || 0);
     if (baseVersion && existing.version !== baseVersion) {
       return { ...existing, needsSnapshot: true };
     }
+    if (!changed.length && !removed.size) return { ...existing, ...newerSample, needsSnapshot: false };
 
     const byId = new Map(existing.members.map((member) => [Number(member?.member_id || 0), member]));
     for (const memberId of removed) byId.delete(memberId);
@@ -951,6 +953,8 @@
     return {
       version: version || existing.version,
       members: Array.from(byId.values()),
+      ...(existing.sampledAt ? { sampledAt: existing.sampledAt } : {}),
+      ...newerSample,
       needsSnapshot: false,
     };
   };

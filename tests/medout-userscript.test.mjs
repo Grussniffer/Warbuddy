@@ -72,7 +72,7 @@ function medoutFixture(overrides = {}) {
     frontendUrl: path => `https://askelads.grusmedia.no${path}`, backendUrl: path => `https://backend.grusmedia.no${path}`,
     getStoredKey: () => 'fixture-only', dataIsStale: () => false, transportIsLive: () => true,
     requestSocketAction: async (action, payload) => { calls.push({ action, payload }); return state.medoutPlan; },
-    publishSharedTransport() {}, sharedBrokerEnabled: () => false, tabBroker: null,
+    publishSharedTransport() {}, observeAlliedChain() {}, checkAlertSounds() {}, sharedBrokerEnabled: () => false, tabBroker: null,
     navigator: { clipboard: { writeText: async () => {} } }, document: { querySelector: () => null },
     ...overrides.globals,
   };

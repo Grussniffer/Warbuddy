@@ -44,6 +44,7 @@
     const onRoleChange = typeof options.onRoleChange === "function" ? options.onRoleChange : noop;
     const onLeaderChange = typeof options.onLeaderChange === "function" ? options.onLeaderChange : noop;
     const onDemandChange = typeof options.onDemandChange === "function" ? options.onDemandChange : noop;
+    const onRetentionChange = typeof options.onRetentionChange === "function" ? options.onRetentionChange : noop;
     const onData = typeof options.onData === "function" ? options.onData : noop;
     const onRequest = typeof options.onRequest === "function"
       ? options.onRequest
@@ -61,10 +62,12 @@
         tabId,
         setScope: noop,
         setActive: noop,
+        setRetained: noop,
         isLeader: () => true,
         hasLeader: () => false,
         leaderId: () => "",
         hasDemand: () => false,
+        hasRetainedDemand: () => false,
         shouldOwnTransport: () => true,
         broadcast: () => false,
         request: () => Promise.reject(new Error("Cross-tab sharing is unavailable")),
@@ -76,11 +79,13 @@
     let closed = false;
     let scope = "";
     let active = false;
+    let retained = false;
     let leader = "";
     let leaderTerm = "";
     let leaderSeenAt = 0;
     let role = "follower";
     let demand = false;
+    let retainedDemand = false;
     let idleUntil = 0;
     let electionTimer = 0;
     let probedLeader = "";
@@ -112,6 +117,19 @@
       else if (role === "leader") idleUntil = now() + idleGraceMs;
       onDemandChange(demand);
     };
+    const currentRetainedDemand = () => {
+      if (closed || !scope) return false;
+      if (retained) return true;
+      const cutoff = now() - leaderTimeoutMs;
+      for (const peer of peers.values()) if (peer.retained && peer.seenAt >= cutoff) return true;
+      return false;
+    };
+    const refreshRetainedDemand = () => {
+      const next = currentRetainedDemand();
+      if (next === retainedDemand) return;
+      retainedDemand = next;
+      onRetentionChange(next);
+    };
     const setLeader = (nextLeader, seenAt = now(), nextLeaderTerm = "") => {
       const normalized = normalizeId(nextLeader);
       const normalizedTerm = normalized ? normalizeId(nextLeaderTerm) : "";
@@ -136,7 +154,7 @@
       role = nextRole;
       onRoleChange(role === "leader", role);
     };
-    const announcePresence = () => post({ kind: "presence", active });
+    const announcePresence = () => post({ kind: "presence", active, retained });
     const announceLeader = () => {
       if (role !== "leader" || leader !== tabId || !leaderTerm) return false;
       leaderSeenAt = now();
@@ -252,6 +270,7 @@
         if (leader === sender && normalizeId(message.leaderTerm) !== leaderTerm) return;
         peers.delete(sender);
         refreshDemand();
+        refreshRetainedDemand();
         if (leader === sender) {
           setLeader("");
           scheduleElection(0);
@@ -260,9 +279,13 @@
       }
       const peer = peers.get(sender) || { active: false, seenAt: 0 };
       peer.seenAt = seenAt;
-      if (message.kind === "presence") peer.active = message.active === true;
+      if (message.kind === "presence") {
+        peer.active = message.active === true;
+        peer.retained = message.retained === true;
+      }
       peers.set(sender, peer);
       refreshDemand();
+      refreshRetainedDemand();
       if (message.kind === "presence" && role === "leader") {
         announceLeader();
         return;
@@ -313,9 +336,11 @@
       const cutoff = now() - leaderTimeoutMs;
       for (const [peerId, peer] of peers) if (peer.seenAt < cutoff) peers.delete(peerId);
       refreshDemand();
+      refreshRetainedDemand();
       if (role === "leader") {
         announcePresence();
-        if (!demand && idleUntil && now() >= idleUntil) return resign();
+        // Retention keeps the established owner available without starting a background election or reconnect.
+        if (!demand && !retainedDemand && idleUntil && now() >= idleUntil) return resign();
         announceLeader();
         return;
       }
@@ -350,8 +375,10 @@
       setRole("follower");
       setLeader("");
       demand = false;
+      retained = false;
       idleUntil = 0;
       scope = nextScope;
+      refreshRetainedDemand();
       if (scope) {
         announcePresence();
         refreshDemand();
@@ -368,6 +395,13 @@
       announcePresence();
       refreshDemand();
       if (active && !leader) scheduleElection();
+    };
+    const setRetained = (value) => {
+      const next = value === true && !!scope && !closed;
+      if (next === retained) return;
+      retained = next;
+      announcePresence();
+      refreshRetainedDemand();
     };
     const request = (requestType, payload = {}, timeout = requestTimeoutMs) => {
       if (containsSecretField(payload)) return Promise.reject(new Error("Secrets cannot be sent between Warbuddy tabs"));
@@ -418,6 +452,7 @@
       peers.clear();
       setRole("follower");
       setLeader("");
+      refreshRetainedDemand();
     };
 
     return Object.freeze({
@@ -425,10 +460,12 @@
       tabId,
       setScope,
       setActive,
+      setRetained,
       isLeader: () => role === "leader",
       hasLeader: () => !!leader && now() - leaderSeenAt <= leaderTimeoutMs,
       leaderId: () => leader,
       hasDemand: () => currentDemand(),
+      hasRetainedDemand: () => currentRetainedDemand(),
       shouldOwnTransport: () => role === "leader" && (currentDemand() || (idleUntil > 0 && now() < idleUntil)),
       broadcast(dataType, payload) {
         if (role !== "leader" || containsSecretField(payload)) return false;
@@ -443,6 +480,7 @@
         leaderId: leader,
         active,
         demand: currentDemand(),
+        retainedDemand: currentRetainedDemand(),
         peerCount: peers.size,
         scope: scope ? "set" : "unset",
       }),

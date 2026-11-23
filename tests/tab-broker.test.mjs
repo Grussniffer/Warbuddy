@@ -138,6 +138,91 @@ describe("Warbuddy cross-tab connection broker", () => {
     second.close();
   });
 
+  it("retains an established connection for a hidden listener without giving it reconnect demand", () => {
+    FakeBroadcastChannel.reset();
+    let clock = 1_000;
+    let runElection = () => {};
+    let maintainLeader = () => {};
+    const retention = [];
+    const leader = createBroker("a", {
+      now: () => clock,
+      setTimeoutFn(callback) { runElection = callback; return 1; },
+      clearTimeoutFn() {},
+      setIntervalFn(callback) { maintainLeader = callback; return 1; },
+      clearIntervalFn() {},
+      onRetentionChange: demand => retention.push(demand),
+    });
+    const listener = createBroker("b", {
+      now: () => clock,
+      setIntervalFn() { return 1; },
+      clearIntervalFn() {},
+      setTimeoutFn() { assert.fail("Retention must not start an election"); },
+    });
+    try {
+      leader.setScope("123:456");
+      listener.setScope("123:456");
+      listener.setRetained(true);
+      assert.equal(leader.hasRetainedDemand(), true);
+      assert.equal(leader.hasLeader(), false);
+
+      leader.setActive(true);
+      runElection();
+      assert.equal(leader.isLeader(), true);
+      leader.setActive(false);
+      clock += 16;
+      maintainLeader();
+      assert.equal(leader.isLeader(), true);
+      assert.equal(leader.hasDemand(), false);
+      assert.equal(leader.shouldOwnTransport(), false);
+      assert.deepEqual(retention, [true]);
+
+      listener.setRetained(false);
+      assert.deepEqual(retention, [true, false]);
+      maintainLeader();
+      assert.equal(leader.isLeader(), false);
+      assert.equal(listener.hasLeader(), false);
+    } finally {
+      leader.close();
+      listener.close();
+    }
+  });
+
+  it("expires silent retention and understands the presence format from older scripts", () => {
+    FakeBroadcastChannel.reset();
+    let clock = 2_000;
+    let maintain = () => {};
+    const retention = [];
+    const reader = createBroker("a", {
+      now: () => clock,
+      setIntervalFn(callback) { maintain = callback; return 1; },
+      clearIntervalFn() {},
+      onRetentionChange: demand => retention.push(demand),
+    });
+    const channel = new FakeBroadcastChannel("private-test-channel");
+    const post = fields => channel.postMessage({
+      protocol: brokerApi.PROTOCOL, scope: "123:456", from: "b", at: clock,
+      kind: "presence", active: false, ...fields,
+    });
+    try {
+      reader.setScope("123:456");
+      post({ retained: true });
+      assert.equal(reader.hasRetainedDemand(), true);
+      post({});
+      assert.equal(reader.hasRetainedDemand(), false);
+      post({ retained: true });
+      clock += 31;
+      maintain();
+      assert.equal(reader.hasRetainedDemand(), false);
+      reader.setRetained(true);
+      reader.setScope("456:123");
+      assert.equal(reader.hasRetainedDemand(), false);
+      assert.deepEqual(retention, [true, false, true, false, true, false]);
+    } finally {
+      reader.close();
+      channel.close();
+    }
+  });
+
   it("probes a throttled hidden leader before considering its heartbeat stale", async () => {
     FakeBroadcastChannel.reset();
     let clock = 1_000;
