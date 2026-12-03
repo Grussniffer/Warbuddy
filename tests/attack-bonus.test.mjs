@@ -63,13 +63,19 @@ test("attack-page notice follows the actual route and current connection, indepe
   const source = readFileSync(new URL("../src/userscript.js", import.meta.url), "utf8");
   const markup = source.slice(source.indexOf("  function attackBonusNoticeMarkup"), source.indexOf("  function targetContextMarkup"));
   const state = { attackTargetId: 99, clockReady: true, alertScoreDataAt: now, socketOpenedAt: now - 500, rosters: new Map([["20", roster]]) };
+  let clock = now;
   const ctx = { core, state, window: { location: { href: "https://www.torn.com/page.php?sid=attack&user2ID=99" } },
     view: { ownFactionId: "10", enemyFactionId: "20", alliedScore: score },
-    observeAlliedChain: () => ({ hits: 99, hitsToBonus: 1 }), trustedNowMs: () => now, DATA_STALE_MS: 45_000,
+    observeAlliedChain: () => ({ hits: 99, hitsToBonus: 1 }), trustedNowMs: () => clock, DATA_STALE_MS: 45_000,
     transportIsLive: () => true, socketIsOpen: () => true, isForeground: () => true, dataIsStale: () => false,
     rosterIsFresh: () => true, escapeHtml: text => text };
   const render = () => runInNewContext(markup + "\nattackBonusNoticeMarkup(view)", ctx);
   assert.match(render(), /Outside war target.*Next hit is bonus #100/);
+  assert.equal(state.attackBonusRefreshAt, now + 44_001);
+  clock = state.attackBonusRefreshAt;
+  assert.equal(render(), "");
+  assert.equal(state.attackBonusRefreshAt, 0);
+  clock = now;
   ctx.rosterIsFresh = () => false;
   assert.match(render(), /Check target faction/);
   ctx.window.location.href = "https://www.torn.com/page.php?sid=attack&user2ID=42";

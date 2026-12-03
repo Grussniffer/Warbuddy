@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Warbuddy
 // @namespace    https://grusmedia.no/warbuddy
-// @version      0.1.79
+// @version      0.1.80
 // @description  Shows a war action queue, shared target Dibs, Medout buddies, watched targets, and live retaliation opportunities inside Torn.
 // @author       SneipLadd [2813921]
 // @homepageURL  https://github.com/Grussniffer/Warbuddy
@@ -1992,7 +1992,7 @@
   if (!core || !warAlerts) return;
 
   const BACKEND_BASE_URL = "https://backend.grusmedia.no";
-  const SCRIPT_VERSION = "0.1.79";
+  const SCRIPT_VERSION = "0.1.80";
   const MEDOUT_URL = "https://askelads.grusmedia.no/medout-buddies";
   const PANEL_ID = "warbuddy-panel";
   const KEY_STORAGE = "warbuddy_api_key";
@@ -2185,6 +2185,7 @@
     attackOutcome: null,
     attackOutcomeArmedAt: 0,
     attackOutcomeReleaseKey: "",
+    attackBonusRefreshAt: 0,
     attackOutcomeScanTimer: 0,
     attackOutcomeObserver: null,
     integratedDecorationsActive: false,
@@ -4595,6 +4596,11 @@
         && state.displayMode !== "floating"
         && !targetPageContextRelevant(targetView)
       ) return;
+      // PDA's compatible mode skips regular renders when the snapshot is unchanged.
+      if (state.attackBonusRefreshAt && state.nowMs >= state.attackBonusRefreshAt) {
+        state.attackBonusRefreshAt = 0;
+        scheduleRender();
+      }
       const renderInterval = hasTimeSensitiveState() ? TICKER_INTERVAL_MS : IDLE_RENDER_INTERVAL_MS;
       if ((!isTornPda || !state.fallbackActive) && Date.now() - state.lastRenderAt >= renderInterval) {
         scheduleRender();
@@ -5974,15 +5980,21 @@
   }
 
   function attackBonusNoticeMarkup(view) {
+    state.attackBonusRefreshAt = 0;
     if (!state.attackTargetId || state.attackOutcome || !state.clockReady || !isForeground()
       || !transportIsLive() || dataIsStale() || core.attackPageTargetId(window.location.href) !== state.attackTargetId
       || (socketIsOpen() && state.alertScoreDataAt < state.socketOpenedAt)) return "";
+    const roster = rosterIsFresh(view.enemyFactionId) ? state.rosters.get(view.enemyFactionId) : undefined;
     const notice = core.outsideHitBonusNotice({
       targetId: state.attackTargetId, ownFactionId: view.ownFactionId, enemyFactionId: view.enemyFactionId,
       alliedScore: view.alliedScore, chain: observeAlliedChain(), now: trustedNowMs(), maxAgeMs: DATA_STALE_MS,
-      roster: rosterIsFresh(view.enemyFactionId) ? state.rosters.get(view.enemyFactionId) : undefined,
+      roster,
     });
-    return notice ? `<span class="wc-bonus-notice ${notice.kind}" role="status"><strong>${escapeHtml(notice.label)}</strong>${escapeHtml(notice.detail)}</span>` : "";
+    if (!notice) return "";
+    state.attackBonusRefreshAt = Math.min(core.chainDeadline(view.alliedScore),
+      core.toTimestampMs(view.alliedScore.updated_at) + DATA_STALE_MS + 1,
+      notice.kind === "unverified" ? Infinity : roster.sampledAt + DATA_STALE_MS + 1);
+    return `<span class="wc-bonus-notice ${notice.kind}" role="status"><strong>${escapeHtml(notice.label)}</strong>${escapeHtml(notice.detail)}</span>`;
   }
 
   function targetContextMarkup(view) {

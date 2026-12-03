@@ -2693,6 +2693,7 @@ describe("Warbuddy userscript source contracts", () => {
     };
 
     const wrongDefender = label(area("defender", 7));
+    assert.equal(resolveMount([wrongDefender]), null);
     const matchedTarget = label(area("defender", 42));
     const profileMatched = resolveMount([wrongDefender, matchedTarget]);
     assert.equal(profileMatched.parent, matchedTarget);

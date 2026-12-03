@@ -10,7 +10,7 @@ On your faction's frontend, open:
 - `/releases?tab=dibs` for the complete ticket-lottery player/admin guide.
 - `/releases?tab=changes` for product release notes.
 
-## 0.1.79
+## 0.1.80
 
 - Open **Options → Alert sounds** to choose from the warboard’s 20 sounds for Dibs, chain warnings and bonus hits. Use the test button beside each choice to hear it at your selected volume. Warbuddy saves the choices for your player in the userscript.
 - During a ranked war, the attack page warns when the defender is outside the opposing faction and your chain is within five hits of a bonus. The final hit gets a stronger warning. When the chain is known but the opponent roster cannot confirm membership, Warbuddy asks you to check the target’s faction. These visual warnings work with sound turned off and use the score and roster already delivered to the script.
