@@ -10,6 +10,10 @@ On your faction's frontend, open:
 - `/releases?tab=dibs` for the complete ticket-lottery player/admin guide.
 - `/releases?tab=changes` for product release notes.
 
+## 0.1.81
+
+- During a ranked war, **Next hit is bonus #N** appears directly above Torn’s Leave, Mug and Hospitalize choices when your faction is one hit from a chain bonus. It identifies war targets, warns about outside hits and asks you to check the faction if the roster is inconclusive. The banner follows the existing live chain feed.
+
 ## 0.1.80
 
 - Open **Options → Alert sounds** to choose from the warboard’s 20 sounds for Dibs, chain warnings and bonus hits. Use the test button beside each choice to hear it at your selected volume. Warbuddy saves the choices for your player in the userscript.

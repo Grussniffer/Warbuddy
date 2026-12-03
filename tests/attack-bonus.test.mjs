@@ -61,7 +61,7 @@ test("an inactive, inferred, stale or scheduled matchup cannot warn", () => {
 
 test("attack-page notice follows the actual route and current connection, independently of audio", () => {
   const source = readFileSync(new URL("../src/userscript.js", import.meta.url), "utf8");
-  const markup = source.slice(source.indexOf("  function attackBonusNoticeMarkup"), source.indexOf("  function targetContextMarkup"));
+  const markup = source.slice(source.indexOf("  function currentAttackBonus"), source.indexOf("  function syncFinishBonus"));
   const state = { attackTargetId: 99, clockReady: true, alertScoreDataAt: now, socketOpenedAt: now - 500, rosters: new Map([["20", roster]]) };
   let clock = now;
   const ctx = { core, state, window: { location: { href: "https://www.torn.com/page.php?sid=attack&user2ID=99" } },
@@ -69,9 +69,11 @@ test("attack-page notice follows the actual route and current connection, indepe
     observeAlliedChain: () => ({ hits: 99, hitsToBonus: 1 }), trustedNowMs: () => clock, DATA_STALE_MS: 45_000,
     transportIsLive: () => true, socketIsOpen: () => true, isForeground: () => true, dataIsStale: () => false,
     rosterIsFresh: () => true, escapeHtml: text => text };
-  const render = () => runInNewContext(markup + "\nattackBonusNoticeMarkup(view)", ctx);
+  const render = () => runInNewContext(markup + "\nattackBonusNoticeMarkup(currentAttackBonus(view))", ctx);
   assert.match(render(), /Outside war target.*Next hit is bonus #100/);
   assert.equal(state.attackBonusRefreshAt, now + 44_001);
+  assert.equal(state.finishBonusDue, true);
+  assert.equal(runInNewContext(markup + "\ncurrentAttackBonus(view).nextBonus", ctx), 100);
   clock = state.attackBonusRefreshAt;
   assert.equal(render(), "");
   assert.equal(state.attackBonusRefreshAt, 0);

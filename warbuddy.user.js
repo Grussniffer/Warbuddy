@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Warbuddy
 // @namespace    https://grusmedia.no/warbuddy
-// @version      0.1.80
+// @version      0.1.81
 // @description  Shows a war action queue, shared target Dibs, Medout buddies, watched targets, and live retaliation opportunities inside Torn.
 // @author       SneipLadd [2813921]
 // @homepageURL  https://github.com/Grussniffer/Warbuddy
@@ -991,7 +991,7 @@
     };
   };
 
-  function outsideHitBonusNotice({ targetId, ownFactionId, enemyFactionId, alliedScore, chain, roster, now, maxAgeMs }) {
+  function attackBonusNotice({ targetId, ownFactionId, enemyFactionId, alliedScore, chain, roster, now, maxAgeMs, includeWarTarget = false }) {
     const hitsLeft = chain?.hitsToBonus;
     if (!Number.isSafeInteger(targetId) || targetId <= 0 || !Number.isSafeInteger(hitsLeft) || hitsLeft < 1 || hitsLeft > 5) return;
     const start = toTimestampMs(alliedScore?.start);
@@ -1005,9 +1005,12 @@
     const verifiedRoster = roster?.fullRoster && !roster.needsSnapshot && recentWarSample(roster.sampledAt)
       && Array.isArray(roster.members) && roster.members.length > 0
       && roster.members.every(member => String(member?.faction_id || "") === enemyFactionId && Number(member?.member_id) > 0);
-    if (verifiedRoster && roster.members.some(member => Number(member.member_id) === targetId)) return;
     const bonus = (chain.hits + hitsLeft).toLocaleString("en-US");
     const lead = hitsLeft === 1 ? `Next hit is bonus #${bonus}.` : `Bonus #${bonus} in ${hitsLeft} hits.`;
+    if (verifiedRoster && roster.members.some(member => Number(member.member_id) === targetId)) {
+      if (includeWarTarget && hitsLeft === 1) return { kind: "war", label: "War target", detail: lead };
+      return;
+    }
     if (!verifiedRoster) return { kind: "unverified", label: "Check target faction", detail: lead };
     return { kind: hitsLeft === 1 ? "urgent" : "outside", label: "Outside war target",
       detail: hitsLeft === 1 ? `${lead} Choose a war target to score it.` : lead };
@@ -1239,7 +1242,8 @@
     normalizeRosterFilter,
     normalizeTargetGroups,
     notificationCandidates,
-    outsideHitBonusNotice,
+    attackBonusNotice,
+    outsideHitBonusNotice: attackBonusNotice,
     profilePageTargetId,
     profileMemberIdFromUrl,
     rosterFilterMatches,
@@ -1992,7 +1996,7 @@
   if (!core || !warAlerts) return;
 
   const BACKEND_BASE_URL = "https://backend.grusmedia.no";
-  const SCRIPT_VERSION = "0.1.80";
+  const SCRIPT_VERSION = "0.1.81";
   const MEDOUT_URL = "https://askelads.grusmedia.no/medout-buddies";
   const PANEL_ID = "warbuddy-panel";
   const KEY_STORAGE = "warbuddy_api_key";
@@ -2012,6 +2016,7 @@
   const INLINE_TOOLS_CLASS = "warbuddy-inline-tools";
   const ROSTER_ACTIONS_CLASS = "warbuddy-roster-actions";
   const TARGET_CONTEXT_ID = "warbuddy-target-context";
+  const FINISH_BONUS_ID = "warbuddy-finish-bonus";
   const ROSTER_CONTEXT_ID = "warbuddy-roster-context";
   const SAFE_INTEGRATED_PARENT_DISPLAYS = new Set(["block", "flow-root", "list-item"]);
   const STATUS_CELL_CLASS = "warbuddy-status-cell";
@@ -2186,6 +2191,9 @@
     attackOutcomeArmedAt: 0,
     attackOutcomeReleaseKey: "",
     attackBonusRefreshAt: 0,
+    finishBonusDue: false,
+    finishGroup: null,
+    previousFinishGroup: null,
     attackOutcomeScanTimer: 0,
     attackOutcomeObserver: null,
     integratedDecorationsActive: false,
@@ -2358,6 +2366,9 @@
     #${TARGET_CONTEXT_ID} .wc-bonus-notice strong { display:block; }
     #${TARGET_CONTEXT_ID} .wc-bonus-notice.urgent { background:#781e25; color:#fff; }
     #${TARGET_CONTEXT_ID} .wc-bonus-notice.unverified { background:#343434; color:#f4f4f5; }
+    #${FINISH_BONUS_ID} { box-sizing:border-box; width:100%; margin:4px 0 8px; padding:6px 10px; border:1px solid #b78b39; border-radius:4px; background:#49310c; color:#ffebbb; text-align:center; font:13px/1.35 Arial,Helvetica,sans-serif; }
+    #${FINISH_BONUS_ID} strong { display:block; font-size:15px; }
+    #${FINISH_BONUS_ID}.urgent { background:#691b24; border-color:#e7858c; color:#fff; }
     body > #${TARGET_CONTEXT_ID}.wc-profile-context { position:fixed !important; inset:auto; z-index:2147483000 !important; display:inline-flex; width:max-content; max-width:min(340px,calc(100vw - 16px)); min-height:18px; max-height:20px; flex:0 1 auto; overflow:visible; margin:0; padding:0 2px; transform:none; vertical-align:middle; }
     :is(body > #${TARGET_CONTEXT_ID}.wc-profile-context).wc-native-overlay-fallback { position:fixed !important; inset:58px 12px auto auto !important; }
     #${ROSTER_CONTEXT_ID}.wc-native-roster-context { position:relative !important; inset:auto !important; z-index:5 !important; display:block; box-sizing:border-box; width:100%; min-width:0; max-width:100%; margin:5px 0; overflow:visible; border:1px solid #526b24; border-radius:3px; background:#202020; color:#e4e4e7; box-shadow:0 1px 4px rgba(0,0,0,.3); font:700 10px/1.25 Arial,Helvetica,sans-serif; }
@@ -3214,6 +3225,10 @@
 
   function removeTargetContext() {
     document.getElementById(TARGET_CONTEXT_ID)?.remove();
+    document.getElementById(FINISH_BONUS_ID)?.remove();
+    state.finishBonusDue = false;
+    state.finishGroup = null;
+    state.attackBonusRefreshAt = 0;
   }
 
   function removeNativeRosterContext() {
@@ -5653,7 +5668,7 @@
       return;
     }
     const element = node?.nodeType === 3 ? node.parentElement : node;
-    if (element?.closest?.(`#${PANEL_ID}, #${TARGET_CONTEXT_ID}`)) return;
+    if (element?.closest?.(`#${PANEL_ID}, #${TARGET_CONTEXT_ID}, #${FINISH_BONUS_ID}`)) return;
     const outcome = core.attackOutcomeFromText(String(element?.innerText || element?.textContent || ""));
     if (outcome) void recordAttackOutcome(outcome);
   }
@@ -5745,6 +5760,42 @@
     if (!memberId || !targetPageFactionEligible(view)) return false;
     if (state.attackTargetId) return true;
     return !!state.profileTargetId;
+  }
+
+  function findAttackFinishChoices() {
+    const controls = "button, a[href], [role='button'], input[type='button'], input[type='submit']";
+    // Torn uses CSS-module class names. Look for the native button row first;
+    // the wrapper also supports layouts with an unnamed row around the choices.
+    for (const selector of ["[class*='dialogButtons']", "[class*='dialogWrapper']"]) {
+      const groups = new Set();
+      for (const region of document.querySelectorAll(selector)) {
+        const moves = new Map();
+        let selectable = false;
+        for (const button of region.querySelectorAll(controls)) {
+          if (button.closest('[hidden], [inert], [aria-hidden="true"]') || !button.getClientRects().length) continue;
+          if (button.checkVisibility ? !button.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })
+            : window.getComputedStyle(button).visibility !== "visible") continue;
+          const caption = button.querySelector("[class*='title' i], [class*='label' i]");
+          const label = [button.textContent, button.getAttribute("aria-label"), button.getAttribute("title"), button.value, caption?.textContent]
+            .map(value => String(value || "").trim().toLowerCase().replace("hospitalise", "hospitalize"))
+            .find(value => value === "leave" || value === "mug" || value === "hospitalize");
+          if (!label) continue;
+          moves.set(label, button);
+          if (!button.matches(':disabled, [aria-disabled="true"]')) selectable = true;
+        }
+        if (!selectable || moves.size !== 3) continue;
+        const buttons = [...moves.values()];
+        let group = buttons[0].parentElement;
+        while (group && !buttons.every(button => group.contains(button))) group = group.parentElement;
+        if (group?.parentElement && region.contains(group)) groups.add(group);
+      }
+      if (groups.size > 1) return null;
+      if (groups.size === 1) {
+        const [before] = groups;
+        return { parent: before.parentElement, before };
+      }
+    }
+    return null;
   }
 
   function attackTargetLabelsContainer() {
@@ -5979,25 +6030,64 @@
     };
   }
 
-  function attackBonusNoticeMarkup(view) {
+  function currentAttackBonus(view) {
     state.attackBonusRefreshAt = 0;
+    state.finishBonusDue = false;
     if (!state.attackTargetId || state.attackOutcome || !state.clockReady || !isForeground()
       || !transportIsLive() || dataIsStale() || core.attackPageTargetId(window.location.href) !== state.attackTargetId
-      || (socketIsOpen() && state.alertScoreDataAt < state.socketOpenedAt)) return "";
+      || (socketIsOpen() && state.alertScoreDataAt < state.socketOpenedAt)) return;
     const roster = rosterIsFresh(view.enemyFactionId) ? state.rosters.get(view.enemyFactionId) : undefined;
-    const notice = core.outsideHitBonusNotice({
+    const chain = observeAlliedChain();
+    const notice = core.attackBonusNotice({
       targetId: state.attackTargetId, ownFactionId: view.ownFactionId, enemyFactionId: view.enemyFactionId,
-      alliedScore: view.alliedScore, chain: observeAlliedChain(), now: trustedNowMs(), maxAgeMs: DATA_STALE_MS,
-      roster,
+      alliedScore: view.alliedScore, chain, now: trustedNowMs(), maxAgeMs: DATA_STALE_MS, roster, includeWarTarget: true,
     });
-    if (!notice) return "";
+    if (!notice) return;
+    state.finishBonusDue = chain.hitsToBonus === 1;
     state.attackBonusRefreshAt = Math.min(core.chainDeadline(view.alliedScore),
       core.toTimestampMs(view.alliedScore.updated_at) + DATA_STALE_MS + 1,
       notice.kind === "unverified" ? Infinity : roster.sampledAt + DATA_STALE_MS + 1);
+    return { ...notice, nextBonus: state.finishBonusDue ? chain.hits + 1 : undefined };
+  }
+
+  function attackBonusNoticeMarkup(notice) {
+    if (!notice || notice.kind === "war") return "";
     return `<span class="wc-bonus-notice ${notice.kind}" role="status"><strong>${escapeHtml(notice.label)}</strong>${escapeHtml(notice.detail)}</span>`;
   }
 
-  function targetContextMarkup(view) {
+  function syncFinishBonus(mount, notice) {
+    let banner = document.getElementById(FINISH_BONUS_ID);
+    state.finishGroup = mount?.before ?? null;
+    if (!mount || !notice) {
+      banner?.remove();
+      return;
+    }
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = FINISH_BONUS_ID;
+      banner.setAttribute("role", "status");
+      banner.setAttribute("aria-atomic", "true");
+      banner.append(document.createElement("strong"), document.createElement("span"));
+    }
+    const guidance = notice.kind === "urgent" ? "Outside war target. Wait for a teammate to land the bonus on a war target."
+      : notice.kind === "war" ? "This is a war target." : "Check the target’s faction before finishing.";
+    const headline = `Next hit is bonus #${notice.nextBonus.toLocaleString("en-US")}.`;
+    if (banner.firstElementChild.textContent !== headline) banner.firstElementChild.textContent = headline;
+    if (banner.lastElementChild.textContent !== guidance) banner.lastElementChild.textContent = guidance;
+    banner.className = notice.kind;
+    if (banner.parentElement !== mount.parent || banner.nextElementSibling !== mount.before) mount.parent.insertBefore(banner, mount.before);
+  }
+
+  function currentFinishMount() {
+    if (!state.finishBonusDue || !state.attackTargetId) return null;
+    const mount = findAttackFinishChoices();
+    // Torn can update the URL before replacing the previous fight's result.
+    if (state.previousFinishGroup && mount?.before === state.previousFinishGroup) return null;
+    if (!state.previousFinishGroup?.isConnected) state.previousFinishGroup = null;
+    return mount;
+  }
+
+  function targetContextMarkup(view, bonusNotice) {
     const memberId = targetPageMemberId();
     if (!memberId) return "";
     const enemyMember = view.enemyRoster.find((candidate) => Number(candidate?.member_id || 0) === memberId);
@@ -6061,7 +6151,7 @@
       const compactError = compactErrorMessage
         ? `<span class="wc-attack-error" role="alert" title="${escapeHtml(compactErrorMessage)}">!</span>`
         : "";
-      return `${attackBonusNoticeMarkup(view)}<span class="wc-native-brand wc-attack-brand" title="Warbuddy · ${escapeHtml(status.label)}">WB</span><span class="wc-native-states">${compactRetaliationState}${compactDibsState}${compactOutcomeMarkup}${compactError}</span><span class="wc-native-actions">${compactLoadoutControl}${compactDibsControl}${medoutMarkup(targetRecord, view)}${compactWatchControl}${toolsControl}</span>`;
+      return `${attackBonusNoticeMarkup(bonusNotice)}<span class="wc-native-brand wc-attack-brand" title="Warbuddy · ${escapeHtml(status.label)}">WB</span><span class="wc-native-states">${compactRetaliationState}${compactDibsState}${compactOutcomeMarkup}${compactError}</span><span class="wc-native-actions">${compactLoadoutControl}${compactDibsControl}${medoutMarkup(targetRecord, view)}${compactWatchControl}${toolsControl}</span>`;
     }
     return "";
   }
@@ -6136,10 +6226,13 @@
       removeTargetContext();
       return false;
     }
+    const bonus = currentAttackBonus(view);
+    const finishMount = currentFinishMount();
+    syncFinishBonus(finishMount, bonus);
     const mountPoint = targetContextMountPoint();
     if (!mountPoint?.parent) {
-      removeTargetContext();
-      return false;
+      document.getElementById(TARGET_CONTEXT_ID)?.remove();
+      return !!finishMount;
     }
     let context = document.getElementById(TARGET_CONTEXT_ID);
     const expectedTagName = String(mountPoint.tagName || (mountPoint.placement === "attack" ? "span" : "div")).toUpperCase();
@@ -6168,7 +6261,7 @@
     if (context.parentNode !== mountPoint.parent) {
       mountPoint.parent.insertBefore(context, mountPoint.before || null);
     }
-    const markup = targetContextMarkup(view);
+    const markup = targetContextMarkup(view, finishMount ? undefined : bonus);
     if (targetMarkupCache.get(context) !== markup || !context.querySelector?.(".wc-native-brand")) {
       const focusSnapshot = capturePanelFocus(context);
       context.innerHTML = markup;
@@ -6813,9 +6906,15 @@
     const floatingPanelMissing = state.displayMode === "floating" && !document.getElementById(PANEL_ID);
     if (targetPageMemberId()) {
       const context = document.getElementById(TARGET_CONTEXT_ID);
-      if (!targetPageFactionEligible(view)) return !!context || !!document.getElementById(PANEL_ID);
+      if (!targetPageFactionEligible(view)) return !!context || !!document.getElementById(PANEL_ID) || state.finishBonusDue;
       if (!targetPageContextRelevant(view)) return !!context || floatingPanelMissing;
       const mountPoint = targetContextMountPoint();
+      if (state.finishBonusDue && state.attackTargetId) {
+        const mount = currentFinishMount();
+        const banner = document.getElementById(FINISH_BONUS_ID);
+        if (mount ? !banner || banner.parentElement !== mount.parent || banner.nextElementSibling !== mount.before : !!banner) return true;
+        if (mount && !mountPoint?.parent && !context) return floatingPanelMissing;
+      }
       return !context
         || !mountPoint?.parent
         || context.parentNode !== mountPoint.parent
@@ -6870,7 +6969,7 @@
         return;
       }
       const outsideWarbuddy = mutations.some((mutation) => !mutation?.target?.closest?.(
-        `#${PANEL_ID}, #${TARGET_CONTEXT_ID}, #${ROSTER_CONTEXT_ID}, #${INTEGRATED_WRAPPER_ID}, .${INLINE_TOOLS_CLASS}, .${ROSTER_ACTIONS_CLASS}`
+        `#${PANEL_ID}, #${TARGET_CONTEXT_ID}, #${FINISH_BONUS_ID}, #${ROSTER_CONTEXT_ID}, #${INTEGRATED_WRAPPER_ID}, .${INLINE_TOOLS_CLASS}, .${ROSTER_ACTIONS_CLASS}`
       ));
       if (!outsideWarbuddy) return;
       if (activeSurfaceMissing()) scheduleRender();
@@ -6898,6 +6997,7 @@
     const targetChanged = nextAttackTargetId !== state.attackTargetId
       || nextProfileTargetId !== state.profileTargetId;
     if (targetChanged) {
+      state.previousFinishGroup = state.attackTargetId && nextAttackTargetId ? state.finishGroup : null;
       state.attackTargetId = nextAttackTargetId;
       state.profileTargetId = nextProfileTargetId;
       state.targetQuickError = "";

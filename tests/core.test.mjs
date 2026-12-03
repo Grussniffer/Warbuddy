@@ -2070,7 +2070,9 @@ describe("Warbuddy userscript source contracts", () => {
     const heartbeatSource = compactSource(sourceSection(source, "function pollPageActivation", "function syncPageActivation"));
 
     assert.match(missingSource, /const floatingPanelMissing = state\.displayMode === "floating" && !document\.getElementById\(PANEL_ID\)/);
-    assert.match(missingSource, /if \(targetPageMemberId\(\)\) \{ const context = document\.getElementById\(TARGET_CONTEXT_ID\); if \(!targetPageFactionEligible\(view\)\) return !!context \|\| !!document\.getElementById\(PANEL_ID\); if \(!targetPageContextRelevant\(view\)\) return !!context \|\| floatingPanelMissing; const mountPoint = targetContextMountPoint\(\)/);
+    assert.match(missingSource, /if \(!targetPageFactionEligible\(view\)\) return !!context \|\| !!document\.getElementById\(PANEL_ID\) \|\| state\.finishBonusDue/);
+    assert.match(missingSource, /if \(!targetPageContextRelevant\(view\)\) return !!context \|\| floatingPanelMissing/);
+    assert.match(missingSource, /const mountPoint = targetContextMountPoint\(\)/);
     assert.match(missingSource, /!context \|\| !mountPoint\?\.parent \|\| context\.parentNode !== mountPoint\.parent/);
     assert.match(missingSource, /Number\(context\.dataset\?\.memberId \|\| 0\) !== targetPageMemberId\(\)/);
     assert.match(missingSource, /!context\.querySelector\?\.\("\.wc-native-brand"\) \|\| floatingPanelMissing/);

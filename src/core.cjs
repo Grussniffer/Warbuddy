@@ -961,7 +961,7 @@
     };
   };
 
-  function outsideHitBonusNotice({ targetId, ownFactionId, enemyFactionId, alliedScore, chain, roster, now, maxAgeMs }) {
+  function attackBonusNotice({ targetId, ownFactionId, enemyFactionId, alliedScore, chain, roster, now, maxAgeMs, includeWarTarget = false }) {
     const hitsLeft = chain?.hitsToBonus;
     if (!Number.isSafeInteger(targetId) || targetId <= 0 || !Number.isSafeInteger(hitsLeft) || hitsLeft < 1 || hitsLeft > 5) return;
     const start = toTimestampMs(alliedScore?.start);
@@ -975,9 +975,12 @@
     const verifiedRoster = roster?.fullRoster && !roster.needsSnapshot && recentWarSample(roster.sampledAt)
       && Array.isArray(roster.members) && roster.members.length > 0
       && roster.members.every(member => String(member?.faction_id || "") === enemyFactionId && Number(member?.member_id) > 0);
-    if (verifiedRoster && roster.members.some(member => Number(member.member_id) === targetId)) return;
     const bonus = (chain.hits + hitsLeft).toLocaleString("en-US");
     const lead = hitsLeft === 1 ? `Next hit is bonus #${bonus}.` : `Bonus #${bonus} in ${hitsLeft} hits.`;
+    if (verifiedRoster && roster.members.some(member => Number(member.member_id) === targetId)) {
+      if (includeWarTarget && hitsLeft === 1) return { kind: "war", label: "War target", detail: lead };
+      return;
+    }
     if (!verifiedRoster) return { kind: "unverified", label: "Check target faction", detail: lead };
     return { kind: hitsLeft === 1 ? "urgent" : "outside", label: "Outside war target",
       detail: hitsLeft === 1 ? `${lead} Choose a war target to score it.` : lead };
@@ -1209,7 +1212,8 @@
     normalizeRosterFilter,
     normalizeTargetGroups,
     notificationCandidates,
-    outsideHitBonusNotice,
+    attackBonusNotice,
+    outsideHitBonusNotice: attackBonusNotice,
     profilePageTargetId,
     profileMemberIdFromUrl,
     rosterFilterMatches,
