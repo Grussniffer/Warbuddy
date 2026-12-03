@@ -3,7 +3,7 @@ import test from "node:test";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { createAlertTracker, normalizeSettings, SynthAudio } = require("../src/war-alerts.cjs");
+const { createAlertTracker, normalizeSettings, SynthAudio, soundPresetGroups, defaultPresets } = require("../src/war-alerts.cjs");
 const now = Date.parse("2026-11-23T15:00:00Z");
 const iso = (at) => new Date(at).toISOString();
 
@@ -24,9 +24,11 @@ function inputs() {
 }
 
 test("sound preferences default to Dibs only and constrain the saved chain warning time", () => {
-  assert.deepEqual(normalizeSettings(null), { dibs: true, chain: false, bonus: false, chainSeconds: 60, volume: "medium" });
+  assert.deepEqual(normalizeSettings(null), { dibs: true, chain: false, bonus: false, chainSeconds: 60, volume: "medium", presets: defaultPresets });
   assert.deepEqual(normalizeSettings({ dibs: false, chain: true, bonus: true, chainSeconds: 400, volume: "high" }),
-    { dibs: false, chain: true, bonus: true, chainSeconds: 300, volume: "high" });
+    { dibs: false, chain: true, bonus: true, chainSeconds: 300, volume: "high", presets: defaultPresets });
+  assert.deepEqual(normalizeSettings({ presets: { dibs: "pager", chain: "toString", bonus: "not-a-sound" } }).presets,
+    { ...defaultPresets, dibs: "pager" });
   assert.equal(normalizeSettings({ chainSeconds: 0 }).chainSeconds, 1);
   assert.equal(normalizeSettings({ chainSeconds: 24.6 }).chainSeconds, 25);
   assert.equal(normalizeSettings({ chainSeconds: Infinity, volume: "quiet" }).volume, "medium");
@@ -155,6 +157,16 @@ test("alert audio requires an unlock and plays distinct tone patterns at the cho
   assert.equal(oscillators[4].at, 12.55);
   assert.equal(oscillators[4].type, "triangle");
   assert.equal(envelopes[2].peak, envelopes[0].peak * 4);
+  const presets = Object.assign({}, ...Object.values(soundPresetGroups));
+  assert.equal(Object.keys(presets).length, 20);
+  for (const kind of ["dibs", "chain", "bonus"]) {
+    for (const [id, preset] of Object.entries(presets)) {
+      oscillators.length = 0;
+      assert.equal(audio.play(kind, "high", .55, id), true);
+      assert.deepEqual(oscillators.map(({ hertz, at, type }) => [hertz, at, type]),
+        preset.tones.map(([hz, offset, , , type = "sine"]) => [hz, 12.55 + offset, type]));
+    }
+  }
   audio.dispose();
   assert.equal(audio.play("bonus", "high"), false);
 });

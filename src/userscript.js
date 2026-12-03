@@ -6,7 +6,7 @@
   if (!core || !warAlerts) return;
 
   const BACKEND_BASE_URL = "https://backend.grusmedia.no";
-  const SCRIPT_VERSION = "0.1.78";
+  const SCRIPT_VERSION = "0.1.79";
   const MEDOUT_URL = "https://askelads.grusmedia.no/medout-buddies";
   const PANEL_ID = "warbuddy-panel";
   const KEY_STORAGE = "warbuddy_api_key";
@@ -199,6 +199,7 @@
     attackOutcome: null,
     attackOutcomeArmedAt: 0,
     attackOutcomeReleaseKey: "",
+    attackBonusRefreshAt: 0,
     attackOutcomeScanTimer: 0,
     attackOutcomeObserver: null,
     integratedDecorationsActive: false,
@@ -366,6 +367,11 @@
     #${TARGET_CONTEXT_ID} .wc-loadout-value { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #${TARGET_CONTEXT_ID}.wc-compact-context { position:static !important; inset:auto !important; z-index:auto; min-width:0; flex-wrap:nowrap; align-items:center; gap:2px; border:1px solid rgba(113,113,122,.65); border-left-width:1px; border-radius:4px; background:rgba(24,24,27,.72); box-shadow:none; font-size:10px; line-height:1.2; vertical-align:middle; }
     #${TARGET_CONTEXT_ID}.wc-attack-context { display:inline-flex; width:auto; max-width:min(260px,100%); flex:0 1 auto; overflow:hidden; margin:1px 0 1px 4px; padding:1px 3px; }
+    #${TARGET_CONTEXT_ID}.wc-attack-context:has(.wc-bonus-notice) { flex-wrap:wrap; }
+    #${TARGET_CONTEXT_ID} .wc-bonus-notice { flex:1 0 100%; min-width:0; padding:3px 5px; border-radius:3px; background:#59370a; color:#fff2b3; font:600 11px/1.25 Arial,Helvetica,sans-serif; white-space:normal; }
+    #${TARGET_CONTEXT_ID} .wc-bonus-notice strong { display:block; }
+    #${TARGET_CONTEXT_ID} .wc-bonus-notice.urgent { background:#781e25; color:#fff; }
+    #${TARGET_CONTEXT_ID} .wc-bonus-notice.unverified { background:#343434; color:#f4f4f5; }
     body > #${TARGET_CONTEXT_ID}.wc-profile-context { position:fixed !important; inset:auto; z-index:2147483000 !important; display:inline-flex; width:max-content; max-width:min(340px,calc(100vw - 16px)); min-height:18px; max-height:20px; flex:0 1 auto; overflow:visible; margin:0; padding:0 2px; transform:none; vertical-align:middle; }
     :is(body > #${TARGET_CONTEXT_ID}.wc-profile-context).wc-native-overlay-fallback { position:fixed !important; inset:58px 12px auto auto !important; }
     #${ROSTER_CONTEXT_ID}.wc-native-roster-context { position:relative !important; inset:auto !important; z-index:5 !important; display:block; box-sizing:border-box; width:100%; min-width:0; max-width:100%; margin:5px 0; overflow:visible; border:1px solid #526b24; border-radius:3px; background:#202020; color:#e4e4e7; box-shadow:0 1px 4px rgba(0,0,0,.3); font:700 10px/1.25 Arial,Helvetica,sans-serif; }
@@ -519,6 +525,8 @@
     #${PANEL_ID} .wc-sound-hint { color:#a1a1aa; font-size:11px; }
     #${PANEL_ID} .wc-sound-settings select, #${PANEL_ID} .wc-sound-settings input[type=number] { width:auto; color:inherit; border:1px solid #52525b; background:#27272a; border-radius:3px; padding:2px 3px; font:inherit; }
     #${PANEL_ID} .wc-sound-settings input[type=number] { width:4em; }
+    #${PANEL_ID} .wc-sound-settings select[data-sound-preset] { flex:1; min-width:0; min-height:28px; }
+    #${PANEL_ID} .wc-sound-choice { margin-top:6px; padding-top:5px; border-top:1px solid #3f3f46; }
     #${PANEL_ID} .wc-option { display:flex; align-items:center; gap:5px; color:#d4d4d8; }
     #${PANEL_ID} .wc-option input { margin:0; accent-color:#10b981; }
     #${PANEL_ID} .wc-display-setting { padding:0 6px 6px; }
@@ -836,7 +844,7 @@
           soundTracker.markPlayed(alert.key);
           continue;
         }
-        if (!alertAudio?.play(alert.kind, alertSettings.volume, delay)) continue;
+        if (!playAlertSound(alert.kind, delay)) continue;
         soundTracker.markPlayed(alert.key);
         heard.set(alert.key, alert.expiresAt);
         delay += 0.55;
@@ -874,23 +882,45 @@
     void unlockAlertAudio();
   }
 
+  function playAlertSound(kind, delay = 0) {
+    return alertAudio?.play(kind, alertSettings.volume, delay, alertSettings.presets[kind]);
+  }
+
   async function testAlertAudio(kind) {
-    if (!warAlerts.soundOptions.some(option => option.id === kind)) return;
-    alertStatus = await unlockAlertAudio() && alertAudio?.play(kind, alertSettings.volume)
-      ? "Test sound played" : "Check this browser’s sound permissions.";
+    const option = warAlerts.soundOptions.find(option => option.id === kind);
+    if (!option) return;
+    alertStatus = await unlockAlertAudio() && playAlertSound(kind)
+      ? `${option.name} test sound played.` : "Check this browser’s sound permissions.";
     scheduleRender();
   }
 
-  function updateAlertSettings(next) {
+  function updateAlertSettings(next, save = true) {
     if (!alertPlayerId) return;
+    const enabledChanged = warAlerts.soundOptions.some(({ id }) => alertSettings[id] !== next[id]);
     if (warAlerts.soundOptions.some(({ id }) => alertSettings[id] && !next[id])) alertAudio?.silence();
     alertSettings = warAlerts.normalizeSettings(next);
     alertStatus = "";
-    try { storage.set(`${ALERT_STORAGE}:${alertPlayerId}`, JSON.stringify(alertSettings)); } catch { /* Keep the current settings for this tab. */ }
-    armAlertAudio();
-    syncForegroundState();
+    if (save) {
+      const key = `${ALERT_STORAGE}:${alertPlayerId}`;
+      try {
+        storage.set(key, JSON.stringify(alertSettings));
+        // GM storage does not fire native storage events. Notify other Torn tabs without copying settings there.
+        if (typeof GM_setValue === "function") window.localStorage?.setItem(key + ":changed", String(Date.now()));
+      } catch { /* Keep the current settings for this tab. */ }
+      armAlertAudio();
+    }
+    if (enabledChanged) syncForegroundState();
     checkAlertSounds();
     scheduleRender();
+  }
+
+  function onAlertStorageChange(event) {
+    const key = `${ALERT_STORAGE}:${alertPlayerId}`;
+    if (!alertPlayerId || (event.key !== key && event.key !== key + ":changed")) return;
+    try {
+      const saved = warAlerts.normalizeSettings(JSON.parse(storage.get(key, "null")));
+      if (JSON.stringify(saved) !== JSON.stringify(alertSettings)) updateAlertSettings(saved, false);
+    } catch { /* A storage failure must not erase this tab's settings. */ }
   }
   const resetPersonalTargets = () => {
     state.targetsOpen = false;
@@ -2580,6 +2610,11 @@
         && state.displayMode !== "floating"
         && !targetPageContextRelevant(targetView)
       ) return;
+      // PDA's compatible mode skips regular renders when the snapshot is unchanged.
+      if (state.attackBonusRefreshAt && state.nowMs >= state.attackBonusRefreshAt) {
+        state.attackBonusRefreshAt = 0;
+        scheduleRender();
+      }
       const renderInterval = hasTimeSensitiveState() ? TICKER_INTERVAL_MS : IDLE_RENDER_INTERVAL_MS;
       if ((!isTornPda || !state.fallbackActive) && Date.now() - state.lastRenderAt >= renderInterval) {
         scheduleRender();
@@ -2684,10 +2719,19 @@
   function soundSettingsMarkup(chainSeconds = alertSettings.chainSeconds) {
     if (!alertPlayerId) return "";
     const readiness = alertStatus || (alertAudioReady ? "Sound ready" : "Test a sound to enable audio.");
-    const rows = warAlerts.soundOptions.map(({ id, name, description, testLabel }) =>
-      `<div class="wc-sound-row"><label class="wc-option"><input type="checkbox" data-sound-kind="${id}" data-focus-key="sound-${id}"${alertSettings[id] ? " checked" : ""}><span>${name}${description ? `<br><span class="wc-sound-hint">${description}</span>` : ""}</span></label><button type="button" class="wc-button" data-test-sound="${id}" data-focus-key="test-sound-${id}" aria-label="Test ${name} sound">${testLabel}</button></div>`
-      + (id === "chain" ? `<label class="wc-option">Warn at <input type="number" min="${warAlerts.minimumChainSeconds}" max="${warAlerts.maximumChainSeconds}" inputmode="numeric" data-field="alert-chain-seconds" value="${escapeHtml(chainSeconds)}"> seconds left</label>` : "")
-    ).join("");
+    const rows = warAlerts.soundOptions.map(({ id, name, description, testLabel }) => {
+      const groups = Object.entries(warAlerts.soundPresetGroups).map(([group, presets]) => {
+        const options = Object.entries(presets).map(([key, preset]) =>
+          `<option value="${key}"${alertSettings.presets[id] === key ? " selected" : ""}>${preset.label}${key === warAlerts.defaultPresets[id] ? " (default)" : ""}</option>`
+        ).join("");
+        return `<optgroup label="${escapeHtml(group)}">${options}</optgroup>`;
+      }).join("");
+      return `<div class="wc-sound-choice">
+        <label class="wc-option"><input type="checkbox" data-sound-kind="${id}" data-focus-key="sound-${id}"${alertSettings[id] ? " checked" : ""}><span>${name}${description ? `<br><span class="wc-sound-hint">${description}</span>` : ""}</span></label>
+        <div class="wc-sound-row"><select data-sound-preset="${id}" data-focus-key="sound-preset-${id}" aria-label="Sound for ${name}">${groups}</select><button type="button" class="wc-button" data-test-sound="${id}" data-focus-key="test-sound-${id}" aria-label="Test ${name} sound">${testLabel}</button></div>
+        ${id === "chain" ? `<label class="wc-option">Warn at <input type="number" min="${warAlerts.minimumChainSeconds}" max="${warAlerts.maximumChainSeconds}" inputmode="numeric" data-field="alert-chain-seconds" value="${escapeHtml(chainSeconds)}"> seconds left</label>` : ""}
+      </div>`;
+    }).join("");
     const volumes = ["low", "medium", "high"].map(volume => `<option value="${volume}"${volume === alertSettings.volume ? " selected" : ""}>${volume[0].toUpperCase() + volume.slice(1)}</option>`).join("");
     return `<fieldset class="wc-sound-settings"><legend>Alert sounds</legend><div class="wc-sound-row"><span class="wc-sound-hint" role="status">${escapeHtml(readiness)}</span><label>Volume <select data-field="alert-volume">${volumes}</select></label></div>${rows}<div class="wc-sound-hint">${isTornPda ? "Keep Warbuddy in view for live sounds." : "Keep this Torn tab open for background alerts."}</div></fieldset>`;
   }
@@ -3721,14 +3765,15 @@
     const targetId = Number(state.attackTargetId || 0);
     const candidates = Array.from(document.querySelectorAll?.("[class*='labelsContainer']") || [])
       .filter((candidate) => candidate?.isConnected !== false);
-    const matchesTargetProfile = (scope) => Array.from(scope?.querySelectorAll?.("a[href*='profiles.php']") || [])
-        .some((anchor) => core.profileMemberIdFromUrl(anchor.getAttribute?.("href") || anchor.href || "") === targetId);
+    const profileIds = (scope) => Array.from(scope?.querySelectorAll?.("a[href*='profiles.php']") || [])
+      .map(anchor => core.profileMemberIdFromUrl(anchor.getAttribute?.("href") || anchor.href || "")).filter(Boolean);
+    const matchesTargetProfile = scope => profileIds(scope).includes(targetId);
     const defenderCandidates = candidates
       .map((candidate) => ({ candidate, defender: candidate.closest?.("[class*='defender']") || null }))
       .filter(({ defender }) => !!defender);
     const matchedDefender = defenderCandidates.find(({ defender }) => matchesTargetProfile(defender));
     if (matchedDefender) return matchedDefender.candidate;
-    if (defenderCandidates.length === 1) return defenderCandidates[0].candidate;
+    if (defenderCandidates.length === 1 && !profileIds(defenderCandidates[0].defender).length) return defenderCandidates[0].candidate;
     const locallyMatched = candidates.filter((candidate) => matchesTargetProfile(candidate.parentElement));
     return locallyMatched.length === 1 ? locallyMatched[0] : null;
   }
@@ -3948,6 +3993,24 @@
     };
   }
 
+  function attackBonusNoticeMarkup(view) {
+    state.attackBonusRefreshAt = 0;
+    if (!state.attackTargetId || state.attackOutcome || !state.clockReady || !isForeground()
+      || !transportIsLive() || dataIsStale() || core.attackPageTargetId(window.location.href) !== state.attackTargetId
+      || (socketIsOpen() && state.alertScoreDataAt < state.socketOpenedAt)) return "";
+    const roster = rosterIsFresh(view.enemyFactionId) ? state.rosters.get(view.enemyFactionId) : undefined;
+    const notice = core.outsideHitBonusNotice({
+      targetId: state.attackTargetId, ownFactionId: view.ownFactionId, enemyFactionId: view.enemyFactionId,
+      alliedScore: view.alliedScore, chain: observeAlliedChain(), now: trustedNowMs(), maxAgeMs: DATA_STALE_MS,
+      roster,
+    });
+    if (!notice) return "";
+    state.attackBonusRefreshAt = Math.min(core.chainDeadline(view.alliedScore),
+      core.toTimestampMs(view.alliedScore.updated_at) + DATA_STALE_MS + 1,
+      notice.kind === "unverified" ? Infinity : roster.sampledAt + DATA_STALE_MS + 1);
+    return `<span class="wc-bonus-notice ${notice.kind}" role="status"><strong>${escapeHtml(notice.label)}</strong>${escapeHtml(notice.detail)}</span>`;
+  }
+
   function targetContextMarkup(view) {
     const memberId = targetPageMemberId();
     if (!memberId) return "";
@@ -4012,7 +4075,7 @@
       const compactError = compactErrorMessage
         ? `<span class="wc-attack-error" role="alert" title="${escapeHtml(compactErrorMessage)}">!</span>`
         : "";
-      return `<span class="wc-native-brand wc-attack-brand" title="Warbuddy · ${escapeHtml(status.label)}">WB</span><span class="wc-native-states">${compactRetaliationState}${compactDibsState}${compactOutcomeMarkup}${compactError}</span><span class="wc-native-actions">${compactLoadoutControl}${compactDibsControl}${medoutMarkup(targetRecord, view)}${compactWatchControl}${toolsControl}</span>`;
+      return `${attackBonusNoticeMarkup(view)}<span class="wc-native-brand wc-attack-brand" title="Warbuddy · ${escapeHtml(status.label)}">WB</span><span class="wc-native-states">${compactRetaliationState}${compactDibsState}${compactOutcomeMarkup}${compactError}</span><span class="wc-native-actions">${compactLoadoutControl}${compactDibsControl}${medoutMarkup(targetRecord, view)}${compactWatchControl}${toolsControl}</span>`;
     }
     return "";
   }
@@ -4418,7 +4481,7 @@
     ].map(([value, label]) => `<button type="button" class="wc-display-mode${state.displayMode === value ? " active" : ""}" data-display-mode="${value}" aria-pressed="${state.displayMode === value ? "true" : "false"}">${label}</button>`).join("");
     const editingChainSeconds = document.activeElement?.dataset?.field === "alert-chain-seconds" && panel.contains(document.activeElement);
     const optionsSection = savedKey
-      ? `<details data-section="options"${state.optionsOpen ? " open" : ""}><summary>Options</summary>${soundSettingsMarkup(editingChainSeconds ? document.activeElement.value : undefined)}<div class="wc-display-setting"><div class="wc-display-label">Layout</div><div class="wc-display-modes" role="group" aria-label="Warbuddy layout">${displayModeOptions}</div></div><div class="wc-options"><label class="wc-option"><input type="checkbox" data-field="roster-dibs-buttons"${state.rosterDibsButtons ? " checked" : ""}>Dibs buttons on war roster rows</label>${notificationOptions}</div>${notificationSupported ? "" : `<div class="wc-privacy">Desktop notifications are not available in this userscript host.</div>`}</details>`
+      ? `<details data-section="options"${state.optionsOpen ? " open" : ""}><summary>Options</summary>${state.optionsOpen ? soundSettingsMarkup(editingChainSeconds ? document.activeElement.value : undefined) : ""}<div class="wc-display-setting"><div class="wc-display-label">Layout</div><div class="wc-display-modes" role="group" aria-label="Warbuddy layout">${displayModeOptions}</div></div><div class="wc-options"><label class="wc-option"><input type="checkbox" data-field="roster-dibs-buttons"${state.rosterDibsButtons ? " checked" : ""}>Dibs buttons on war roster rows</label>${notificationOptions}</div>${notificationSupported ? "" : `<div class="wc-privacy">Desktop notifications are not available in this userscript host.</div>`}</details>`
       : "";
 
     const showKeyEditor = !savedKey || state.keyEditorOpen || state.authTerminal;
@@ -4443,7 +4506,11 @@
     </div>`;
     const rosterHeader = `<div class="wc-roster-summary"><button type="button" class="wc-roster-summary-button" data-action="toggle-roster-controls" aria-expanded="${state.rosterControlsOpen ? "true" : "false"}"><span class="wc-roster-chevron">${state.rosterControlsOpen ? "&#9660;" : "&#9654;"}</span><span class="wc-roster-name">Warbuddy</span><span class="wc-roster-beta">Beta</span>${matchupLabel ? `<span class="wc-roster-matchup" title="${escapeHtml(matchupTitle)}">${escapeHtml(matchupLabel)}</span>` : ""}</button><span class="wc-roster-status"><span class="wc-dot ${status.tone}"></span>${escapeHtml(status.label)}</span><span class="wc-roster-counts">${rosterChainMarkup ? `<span class="wc-roster-chains">${rosterChainMarkup}</span>` : ""}<span class="wc-roster-watched">Watched ${savedTargetIds().length}</span><span>Queue ${actionableMemberIds.size}</span><span>Retals ${view.retaliation.length}</span></span></div>`;
     const panelMarkup = `${inlineAccordion ? "" : rosterMode ? rosterHeader : standardHeader}<div class="wc-body">${panelBody}</div>`;
-    if (panelMarkupCache.get(panel) === panelMarkup && panel.querySelector(".wc-body")) {
+    const activePreset = document.activeElement;
+    // Replacing a focused native picker dismisses its menu when the live clock ticks.
+    const pickingSound = activePreset?.dataset?.soundPreset && panel.contains(activePreset) && savedKey && state.optionsOpen
+      && (!globalThis.CSS?.supports?.("selector(select:open)") || activePreset.matches(":open"));
+    if (pickingSound || (panelMarkupCache.get(panel) === panelMarkup && panel.querySelector(".wc-body"))) {
       syncIntegratedMemberTools(view);
       positionOpenDibsTip(document);
       return;
@@ -4479,7 +4546,10 @@
       state.moreActionsOpen = event.currentTarget.open;
     });
     panel.querySelector('[data-section="options"]')?.addEventListener("toggle", (event) => {
-      state.optionsOpen = event.currentTarget.open;
+      const open = event.currentTarget.open;
+      if (open === state.optionsOpen) return;
+      state.optionsOpen = open;
+      scheduleRender();
     });
     panel.querySelector('[data-action="toggle-roster-controls"]')?.addEventListener("click", () => {
       state.rosterControlsOpen = !state.rosterControlsOpen;
@@ -4567,6 +4637,12 @@
     });
     panel.querySelectorAll("[data-sound-kind]").forEach(input => {
       input.addEventListener("change", () => updateAlertSettings({ ...alertSettings, [input.dataset.soundKind]: input.checked }));
+    });
+    panel.querySelectorAll("[data-sound-preset]").forEach(select => {
+      select.addEventListener("blur", scheduleRender);
+      select.addEventListener("change", () => updateAlertSettings({
+        ...alertSettings, presets: { ...alertSettings.presets, [select.dataset.soundPreset]: select.value },
+      }));
     });
     panel.querySelectorAll("[data-test-sound]").forEach(button => {
       button.addEventListener("click", () => void testAlertAudio(button.dataset.testSound));
@@ -5029,6 +5105,7 @@
     scheduleRender();
   });
   window.addEventListener("focus", syncVisibilityState);
+  window.addEventListener("storage", onAlertStorageChange);
   window.addEventListener("online", syncForegroundState);
   window.addEventListener("offline", syncForegroundState);
   const handleViewportResize = () => {

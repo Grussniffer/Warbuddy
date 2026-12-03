@@ -935,7 +935,7 @@
       return { ...existing, ...newerSample, needsSnapshot: false };
     }
     if (Array.isArray(payload?.members)) {
-      return { version, members: payload.members.slice(), ...(sampledAt ? { sampledAt } : {}), needsSnapshot: false };
+      return { version, members: payload.members.slice(), fullRoster: true, ...(sampledAt ? { sampledAt } : {}), needsSnapshot: false };
     }
     if (existing.needsSnapshot) return { ...existing, needsSnapshot: true };
 
@@ -945,7 +945,8 @@
     if (baseVersion && existing.version !== baseVersion) {
       return { ...existing, needsSnapshot: true };
     }
-    if (!changed.length && !removed.size) return { ...existing, ...newerSample, needsSnapshot: false };
+    const fullRoster = !!(existing.fullRoster && version && baseVersion === existing.version && baseVersion > 0);
+    if (!changed.length && !removed.size) return { ...existing, ...newerSample, fullRoster, needsSnapshot: false };
 
     const byId = new Map(existing.members.map((member) => [Number(member?.member_id || 0), member]));
     for (const memberId of removed) byId.delete(memberId);
@@ -953,11 +954,34 @@
     return {
       version: version || existing.version,
       members: Array.from(byId.values()),
+      fullRoster,
       ...(existing.sampledAt ? { sampledAt: existing.sampledAt } : {}),
       ...newerSample,
       needsSnapshot: false,
     };
   };
+
+  function outsideHitBonusNotice({ targetId, ownFactionId, enemyFactionId, alliedScore, chain, roster, now, maxAgeMs }) {
+    const hitsLeft = chain?.hitsToBonus;
+    if (!Number.isSafeInteger(targetId) || targetId <= 0 || !Number.isSafeInteger(hitsLeft) || hitsLeft < 1 || hitsLeft > 5) return;
+    const start = toTimestampMs(alliedScore?.start);
+    const scoreAt = toTimestampMs(alliedScore?.updated_at);
+    const recentWarSample = at => at >= start && at <= now && now - at <= maxAgeMs;
+    if (!start || !recentWarSample(scoreAt)
+      || String(alliedScore?.factionId || alliedScore?.faction_id || "") !== ownFactionId
+      || !enemyFactionId || enemyFactionId === ownFactionId
+      || String(alliedScore.opponentFactionId || alliedScore.opponent_faction_id || "") !== enemyFactionId) return;
+
+    const verifiedRoster = roster?.fullRoster && !roster.needsSnapshot && recentWarSample(roster.sampledAt)
+      && Array.isArray(roster.members) && roster.members.length > 0
+      && roster.members.every(member => String(member?.faction_id || "") === enemyFactionId && Number(member?.member_id) > 0);
+    if (verifiedRoster && roster.members.some(member => Number(member.member_id) === targetId)) return;
+    const bonus = (chain.hits + hitsLeft).toLocaleString("en-US");
+    const lead = hitsLeft === 1 ? `Next hit is bonus #${bonus}.` : `Bonus #${bonus} in ${hitsLeft} hits.`;
+    if (!verifiedRoster) return { kind: "unverified", label: "Check target faction", detail: lead };
+    return { kind: hitsLeft === 1 ? "urgent" : "outside", label: "Outside war target",
+      detail: hitsLeft === 1 ? `${lead} Choose a war target to score it.` : lead };
+  }
 
   const buildActionQueue = ({
     enemies = [],
@@ -1185,6 +1209,7 @@
     normalizeRosterFilter,
     normalizeTargetGroups,
     notificationCandidates,
+    outsideHitBonusNotice,
     profilePageTargetId,
     profileMemberIdFromUrl,
     rosterFilterMatches,

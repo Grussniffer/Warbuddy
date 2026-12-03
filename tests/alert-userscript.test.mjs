@@ -71,7 +71,8 @@ function fixture(overrides = {}) {
   };
   const names = [
     "enabledAlertSounds", "canRetainAlertSocket", "pendingAlertSounds", "checkAlertSounds",
-    "playDueAlertSounds", "syncSocketAlertMode",
+    "playDueAlertSounds", "playAlertSound", "syncSocketAlertMode", "testAlertAudio", "loadAlertPreferences",
+    "updateAlertSettings", "soundSettingsMarkup", "onAlertStorageChange",
   ];
   const functions = names.map((name) => {
     const start = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(source)?.index;
@@ -145,4 +146,52 @@ test("compatible HTTP data is usable for foreground sounds only", () => {
   assert.equal(f.api.pendingAlertSounds(now).length, 0);
   f.globals.document.visibilityState = "visible";
   assert.equal(f.api.pendingAlertSounds(now).length, 1);
+});
+
+test("selectors, saved preferences, previews and live cues use each player's selected preset", async () => {
+  const played = [];
+  const f = fixture({
+    alertStatus: "", armAlertAudio() {}, syncForegroundState() {}, scheduleRender() {}, unlockAlertAudio: async () => true,
+    escapeHtml: value => String(value).replaceAll("&", "&amp;"),
+    alertAudio: { silence() {}, play(...args) { played.push(args); return true; } },
+  });
+  const presets = { dibs: "doorbell", chain: "pager", bonus: "arcade-coin" };
+  f.api.updateAlertSettings({ ...f.globals.alertSettings, dibs: false, volume: "high", presets });
+  assert.deepEqual(JSON.parse(f.sharedData.get("test-alerts:1")).presets, presets);
+  f.api.loadAlertPreferences("2");
+  assert.deepEqual(f.globals.alertSettings.presets, warAlerts.defaultPresets);
+  f.api.loadAlertPreferences("1");
+  const html = f.api.soundSettingsMarkup();
+  for (const { id, name } of warAlerts.soundOptions) {
+    const select = html.match(new RegExp(`<select data-sound-preset="${id}"[^>]*>([\\s\\S]*?)</select>`));
+    assert.ok(select);
+    assert.match(select[0], new RegExp(`aria-label="Sound for ${name}"`));
+    assert.equal((select[1].match(/<option /g) || []).length, 20);
+    assert.equal((select[1].match(/<optgroup /g) || []).length, 4);
+    assert.ok(select[1].includes(`value="${presets[id]}" selected`));
+    assert.ok(html.includes(`data-test-sound="${id}"`));
+    await f.api.testAlertAudio(id);
+    assert.equal(f.globals.alertSettings[id], false);
+  }
+  assert.deepEqual(played.splice(0), Object.entries(presets).map(([id, preset]) => [id, "high", 0, preset]));
+  f.state.scores.set("10", { factionId: "10", chain: 21, chain_timer: iso(now + 20_000) });
+  f.api.updateAlertSettings({ ...f.globals.alertSettings, dibs: true, chain: true, bonus: true });
+  await nextTask();
+  assert.deepEqual(played, Object.entries(presets).map(([id, preset], i) => [id, "high", .55 * i, preset]));
+});
+
+test("other open Torn tabs adopt only their player's saved presets, without re-broadcasting or restarting transport", () => {
+  const f = fixture({
+    alertStatus: "", armAlertAudio() { assert.fail("No user gesture in a storage event"); },
+    syncForegroundState() { assert.fail("Changing a preset does not change transport demand"); }, scheduleRender() {},
+  });
+  const next = { ...f.globals.alertSettings, presets: { ...f.globals.alertSettings.presets, dibs: "sonar" } };
+  f.sharedData.set("test-alerts:1", JSON.stringify(next));
+  f.globals.storage.set = (key) => assert.notEqual(key, "test-alerts:1", "No echo to the player's sound preferences");
+  f.api.onAlertStorageChange({ key: "test-alerts:2:changed" });
+  assert.equal(f.globals.alertSettings.presets.dibs, "rising-chime");
+  for (const key of ["test-alerts:1", "test-alerts:1:changed"]) {
+    f.api.onAlertStorageChange({ key });
+    assert.equal(f.globals.alertSettings.presets.dibs, "sonar");
+  }
 });
