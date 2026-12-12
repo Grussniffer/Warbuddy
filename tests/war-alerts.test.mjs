@@ -24,15 +24,38 @@ function inputs() {
 }
 
 test("sound preferences default to Dibs only and constrain the saved chain warning time", () => {
-  assert.deepEqual(normalizeSettings(null), { dibs: true, chain: false, bonus: false, chainSeconds: 60, volume: "medium", presets: defaultPresets });
+  assert.deepEqual(normalizeSettings(null), { dibs: true, chain: false, bonus: false, confirmOutsideBonus: true, chainSeconds: 60, volume: "medium", presets: defaultPresets });
+  assert.equal(normalizeSettings({confirmOutsideBonus: false}).confirmOutsideBonus, false);
   assert.deepEqual(normalizeSettings({ dibs: false, chain: true, bonus: true, chainSeconds: 400, volume: "high" }),
-    { dibs: false, chain: true, bonus: true, chainSeconds: 300, volume: "high", presets: defaultPresets });
+    { dibs: false, chain: true, bonus: true, confirmOutsideBonus: true, chainSeconds: 300, volume: "high", presets: defaultPresets });
   assert.deepEqual(normalizeSettings({ presets: { dibs: "pager", chain: "toString", bonus: "not-a-sound" } }).presets,
     { ...defaultPresets, dibs: "pager" });
   assert.equal(normalizeSettings({ chainSeconds: 0 }).chainSeconds, 1);
   assert.equal(normalizeSettings({ chainSeconds: 24.6 }).chainSeconds, 25);
   assert.equal(normalizeSettings({ chainSeconds: Infinity, volume: "quiet" }).volume, "medium");
   assert.equal(normalizeSettings({ chainSeconds: Infinity }).chainSeconds, 60);
+});
+
+test("only a verified outsider at the actual next bonus gets a distinct, single alarm", () => {
+  const tracker = createAlertTracker();
+  const input = inputs();
+  input.settings = normalizeSettings({ dibs: false, bonus: true });
+  const [ordinary] = tracker.pending(input);
+  tracker.markPlayed(ordinary.key);
+  assert.deepEqual(tracker.pending({ ...input, outsideBonus: 25 }), []);
+  input.alliedScore.chain = 24;
+  assert.deepEqual(tracker.pending(input), []);
+  assert.deepEqual(tracker.pending({ ...input, outsideBonus: 50 }), []);
+  input.outsideBonus = 25;
+  const [urgent] = tracker.pending(input);
+  assert.equal(urgent.preset, "two-tone-alarm");
+  assert.equal(urgent.replaces, ordinary.key);
+  input.settings.presets.bonus = "two-tone-alarm";
+  assert.equal(tracker.pending(input)[0].preset, "warning-pulse");
+  tracker.markPlayed(urgent.key);
+  assert.deepEqual(tracker.pending(input), []);
+  input.settings.bonus = false;
+  assert.deepEqual(createAlertTracker().pending(input), []);
 });
 
 test("Dibs uses the 10s hearing window with sample freshness and dedupes played cues", () => {

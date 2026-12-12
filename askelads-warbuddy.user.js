@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Warbuddy
 // @namespace    https://grusmedia.no/warbuddy
-// @version      0.1.81
+// @version      0.1.82
 // @description  Shows a war action queue, shared target Dibs, Medout buddies, watched targets, and live retaliation opportunities inside Torn.
 // @author       SneipLadd [2813921]
 // @homepageURL  https://github.com/Grussniffer/Warbuddy
@@ -1267,7 +1267,7 @@
   const soundOptions = [
     { id: "dibs", name: "Dibs", description: "10s before hospital release", testLabel: "Test Dibs" },
     { id: "chain", name: "Chain warning", description: "", testLabel: "Test chain" },
-    { id: "bonus", name: "Bonus hit", description: "Within 5 hits of a bonus", testLabel: "Test bonus" },
+    { id: "bonus", name: "Bonus hit", description: "Within 5 hits, plus an alarm on a non-war target if the next hit is the bonus", testLabel: "Test bonus" },
   ];
   const minimumChainSeconds = 1;
   const maximumChainSeconds = 300;
@@ -1321,7 +1321,8 @@
   const soundPresets = Object.assign({}, ...Object.values(soundPresetGroups));
 
   function normalizeSettings(value) {
-    const settings = { dibs: true, chain: false, bonus: false, chainSeconds: 60, volume: "medium", presets: { ...defaultPresets } };
+    const settings = { dibs: true, chain: false, bonus: false, confirmOutsideBonus: value?.confirmOutsideBonus !== false,
+      chainSeconds: 60, volume: "medium", presets: { ...defaultPresets } };
     for (const { id } of soundOptions) {
       if (typeof value?.[id] === "boolean") settings[id] = value[id];
       const preset = value?.presets?.[id];
@@ -1381,7 +1382,7 @@
       return { ...chain, expiresAt };
     }
 
-    function pending({ playerId, factionId, now, settings, alliedScore, dibs, enemyMembers = [], rosterSampledAt }) {
+    function pending({ playerId, factionId, now, settings, alliedScore, dibs, enemyMembers = [], rosterSampledAt, outsideBonus }) {
       playerId = String(playerId || "");
       factionId = String(factionId || "");
       if (!playerId || !factionId || !Number.isFinite(now)) return [];
@@ -1393,9 +1394,18 @@
           kind: "chain", key: `chain:${scope}:${hits}:${expiresAt}`, at: expiresAt - settings.chainSeconds * 1_000, expiresAt,
         });
         const bonus = settings.bonus ? nextChainBonus(hits) : undefined;
-        if (bonus !== undefined && bonus - hits <= 5) alerts.push({
-          kind: "bonus", key: `bonus:${scope}:${run}:${bonus}`, at: now, expiresAt,
-        });
+        if (bonus !== undefined && bonus - hits <= 5) {
+          const key = `bonus:${scope}:${run}:${bonus}`;
+          const cue = { kind: "bonus", key, at: now, expiresAt };
+          if (outsideBonus === bonus && bonus === hits + 1) {
+            // Warn once even if the five-hit cue has already played. If the
+            // player arrives at the last hit, skip the ordinary fanfare.
+            cue.key = `outside:${key}`;
+            cue.replaces = key;
+            cue.preset = settings.presets.bonus === "two-tone-alarm" ? "warning-pulse" : "two-tone-alarm";
+          }
+          alerts.push(cue);
+        }
       }
       return alerts.filter(({ key, expiresAt }) => expiresAt > now && !heard.has(key));
     }
@@ -1996,7 +2006,7 @@
   if (!core || !warAlerts) return;
 
   const BACKEND_BASE_URL = "https://backend.grusmedia.no";
-  const SCRIPT_VERSION = "0.1.81";
+  const SCRIPT_VERSION = "0.1.82";
   const MEDOUT_URL = "https://askelads.grusmedia.no/medout-buddies";
   const PANEL_ID = "warbuddy-panel";
   const KEY_STORAGE = "warbuddy_api_key";
@@ -2193,6 +2203,8 @@
     attackBonusRefreshAt: 0,
     finishBonusDue: false,
     finishGroup: null,
+    finishGuardKey: null,
+    finishPermission: null,
     previousFinishGroup: null,
     attackOutcomeScanTimer: 0,
     attackOutcomeObserver: null,
@@ -2364,11 +2376,23 @@
     #${TARGET_CONTEXT_ID}.wc-attack-context:has(.wc-bonus-notice) { flex-wrap:wrap; }
     #${TARGET_CONTEXT_ID} .wc-bonus-notice { flex:1 0 100%; min-width:0; padding:3px 5px; border-radius:3px; background:#59370a; color:#fff2b3; font:600 11px/1.25 Arial,Helvetica,sans-serif; white-space:normal; }
     #${TARGET_CONTEXT_ID} .wc-bonus-notice strong { display:block; }
-    #${TARGET_CONTEXT_ID} .wc-bonus-notice.urgent { background:#781e25; color:#fff; }
+    #${TARGET_CONTEXT_ID} .wc-bonus-notice:is(.outside,.urgent) { background:#781e25; color:#fff; }
     #${TARGET_CONTEXT_ID} .wc-bonus-notice.unverified { background:#343434; color:#f4f4f5; }
     #${FINISH_BONUS_ID} { box-sizing:border-box; width:100%; margin:4px 0 8px; padding:6px 10px; border:1px solid #b78b39; border-radius:4px; background:#49310c; color:#ffebbb; text-align:center; font:13px/1.35 Arial,Helvetica,sans-serif; }
     #${FINISH_BONUS_ID} strong { display:block; font-size:15px; }
-    #${FINISH_BONUS_ID}.urgent { background:#691b24; border-color:#e7858c; color:#fff; }
+    #${FINISH_BONUS_ID}:is(.outside,.urgent) { background:#691b24; border-color:#e7858c; color:#fff; }
+    #${FINISH_BONUS_ID}.urgent { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:5px 12px; }
+    /* Reserve both messages' space so a change of state can't move a finish button under a thumb. */
+    #${FINISH_BONUS_ID}.urgent > div { display:grid; min-width:0; }
+    #${FINISH_BONUS_ID}.urgent span { grid-area:2/1; }
+    #${FINISH_BONUS_ID} span[aria-hidden="true"] { visibility:hidden; }
+    #${FINISH_BONUS_ID} button { width:128px; box-sizing:border-box; padding:7px 8px; min-height:36px; border:1px solid #ffb6bc; border-radius:4px; background:#401017; color:#fff; cursor:pointer; font:600 13px/1.3 Arial,Helvetica,sans-serif; }
+    #${FINISH_BONUS_ID} button:is(:hover,:focus) { outline:2px solid #fff; outline-offset:2px; }
+    #${FINISH_BONUS_ID} button[aria-pressed="true"] { background:#fff; color:#691b24; }
+    @media (prefers-reduced-motion:no-preference) {
+      @keyframes wc-bonus-pulse { 50% { box-shadow:inset 0 0 0 2px #ffd2d5,0 0 8px #eb4455; } }
+      #${TARGET_CONTEXT_ID} .wc-bonus-notice.urgent, #${FINISH_BONUS_ID}.urgent { animation:wc-bonus-pulse .85s ease-in-out 2; }
+    }
     body > #${TARGET_CONTEXT_ID}.wc-profile-context { position:fixed !important; inset:auto; z-index:2147483000 !important; display:inline-flex; width:max-content; max-width:min(340px,calc(100vw - 16px)); min-height:18px; max-height:20px; flex:0 1 auto; overflow:visible; margin:0; padding:0 2px; transform:none; vertical-align:middle; }
     :is(body > #${TARGET_CONTEXT_ID}.wc-profile-context).wc-native-overlay-fallback { position:fixed !important; inset:58px 12px auto auto !important; }
     #${ROSTER_CONTEXT_ID}.wc-native-roster-context { position:relative !important; inset:auto !important; z-index:5 !important; display:block; box-sizing:border-box; width:100%; min-width:0; max-width:100%; margin:5px 0; overflow:visible; border:1px solid #526b24; border-radius:3px; background:#202020; color:#e4e4e7; box-shadow:0 1px 4px rgba(0,0,0,.3); font:700 10px/1.25 Arial,Helvetica,sans-serif; }
@@ -2526,6 +2550,7 @@
     #${PANEL_ID} .wc-sound-choice { margin-top:6px; padding-top:5px; border-top:1px solid #3f3f46; }
     #${PANEL_ID} .wc-option { display:flex; align-items:center; gap:5px; color:#d4d4d8; }
     #${PANEL_ID} .wc-option input { margin:0; accent-color:#10b981; }
+    #${PANEL_ID} .wc-finish-setting { padding:6px; }
     #${PANEL_ID} .wc-display-setting { padding:0 6px 6px; }
     #${PANEL_ID} .wc-display-label { margin-bottom:4px; color:#a1a1aa; font-size:10px; }
     #${PANEL_ID} .wc-display-modes { display:grid; grid-template-columns:1fr 1fr; gap:4px; }
@@ -2793,11 +2818,13 @@
     const factionId = String(state.session?.factionId || "");
     const enemyFactionId = currentEnemyFactionId();
     const roster = state.rosters.get(enemyFactionId);
+    const attack = alertSettings.bonus && state.attackTargetId ? liveAttackBonus() : undefined;
     return soundTracker.pending({
       playerId: alertPlayerId,
       factionId,
       now,
       settings: alertSettings,
+      outsideBonus: attack?.kind === "urgent" ? attack.nextBonus : undefined,
       alliedScore: !live || state.alertScoreDataAt >= state.socketOpenedAt ? core.scoreForFaction(state.scores, factionId) : undefined,
       dibs: core.dibsFeatureEnabled(state.settings) && (!live || state.alertDibsDataAt >= state.socketOpenedAt)
         ? state.dibs : undefined,
@@ -2841,9 +2868,13 @@
           soundTracker.markPlayed(alert.key);
           continue;
         }
-        if (!playAlertSound(alert.kind, delay)) continue;
+        if (!playAlertSound(alert.kind, delay, alert.preset)) continue;
         soundTracker.markPlayed(alert.key);
         heard.set(alert.key, alert.expiresAt);
+        if (alert.replaces) {
+          soundTracker.markPlayed(alert.replaces);
+          heard.set(alert.replaces, alert.expiresAt);
+        }
         delay += 0.55;
       }
       if (delay) {
@@ -2879,8 +2910,8 @@
     void unlockAlertAudio();
   }
 
-  function playAlertSound(kind, delay = 0) {
-    return alertAudio?.play(kind, alertSettings.volume, delay, alertSettings.presets[kind]);
+  function playAlertSound(kind, delay = 0, preset = alertSettings.presets[kind]) {
+    return alertAudio?.play(kind, alertSettings.volume, delay, preset);
   }
 
   async function testAlertAudio(kind) {
@@ -2893,6 +2924,7 @@
 
   function updateAlertSettings(next, save = true) {
     if (!alertPlayerId) return;
+    if (next.confirmOutsideBonus !== alertSettings.confirmOutsideBonus) state.finishPermission = null;
     const enabledChanged = warAlerts.soundOptions.some(({ id }) => alertSettings[id] !== next[id]);
     if (warAlerts.soundOptions.some(({ id }) => alertSettings[id] && !next[id])) alertAudio?.silence();
     alertSettings = warAlerts.normalizeSettings(next);
@@ -3228,6 +3260,8 @@
     document.getElementById(FINISH_BONUS_ID)?.remove();
     state.finishBonusDue = false;
     state.finishGroup = null;
+    state.finishGuardKey = null;
+    state.finishPermission = null;
     state.attackBonusRefreshAt = 0;
   }
 
@@ -4734,7 +4768,8 @@
       </div>`;
     }).join("");
     const volumes = ["low", "medium", "high"].map(volume => `<option value="${volume}"${volume === alertSettings.volume ? " selected" : ""}>${volume[0].toUpperCase() + volume.slice(1)}</option>`).join("");
-    return `<fieldset class="wc-sound-settings"><legend>Alert sounds</legend><div class="wc-sound-row"><span class="wc-sound-hint" role="status">${escapeHtml(readiness)}</span><label>Volume <select data-field="alert-volume">${volumes}</select></label></div>${rows}<div class="wc-sound-hint">${isTornPda ? "Keep Warbuddy in view for live sounds." : "Keep this Torn tab open for background alerts."}</div></fieldset>`;
+    return `<label class="wc-option wc-finish-setting"><input type="checkbox" data-field="confirm-outside-bonus"${alertSettings.confirmOutsideBonus ? " checked" : ""}><span>Confirm non-war bonus hits<br><span class="wc-sound-hint">Only when the very next hit is a bonus. Turn off for warnings only.</span></span></label>
+      <fieldset class="wc-sound-settings"><legend>Alert sounds</legend><div class="wc-sound-row"><span class="wc-sound-hint" role="status">${escapeHtml(readiness)}</span><label>Volume <select data-field="alert-volume">${volumes}</select></label></div>${rows}<div class="wc-sound-hint">${isTornPda ? "Keep Warbuddy in view for live sounds." : "Keep this Torn tab open for background alerts."}</div></fieldset>`;
   }
 
   const statusView = () => {
@@ -5767,7 +5802,7 @@
     // Torn uses CSS-module class names. Look for the native button row first;
     // the wrapper also supports layouts with an unnamed row around the choices.
     for (const selector of ["[class*='dialogButtons']", "[class*='dialogWrapper']"]) {
-      const groups = new Set();
+      const groups = new Map();
       for (const region of document.querySelectorAll(selector)) {
         const moves = new Map();
         let selectable = false;
@@ -5787,12 +5822,12 @@
         const buttons = [...moves.values()];
         let group = buttons[0].parentElement;
         while (group && !buttons.every(button => group.contains(button))) group = group.parentElement;
-        if (group?.parentElement && region.contains(group)) groups.add(group);
+        if (group?.parentElement && region.contains(group)) groups.set(group, buttons);
       }
       if (groups.size > 1) return null;
       if (groups.size === 1) {
-        const [before] = groups;
-        return { parent: before.parentElement, before };
+        const [[before, buttons]] = groups;
+        return { parent: before.parentElement, before, buttons };
       }
     }
     return null;
@@ -6031,8 +6066,6 @@
   }
 
   function currentAttackBonus(view) {
-    state.attackBonusRefreshAt = 0;
-    state.finishBonusDue = false;
     if (!state.attackTargetId || state.attackOutcome || !state.clockReady || !isForeground()
       || !transportIsLive() || dataIsStale() || core.attackPageTargetId(window.location.href) !== state.attackTargetId
       || (socketIsOpen() && state.alertScoreDataAt < state.socketOpenedAt)) return;
@@ -6043,11 +6076,22 @@
       alliedScore: view.alliedScore, chain, now: trustedNowMs(), maxAgeMs: DATA_STALE_MS, roster, includeWarTarget: true,
     });
     if (!notice) return;
-    state.finishBonusDue = chain.hitsToBonus === 1;
-    state.attackBonusRefreshAt = Math.min(core.chainDeadline(view.alliedScore),
+    const deadline = core.chainDeadline(view.alliedScore);
+    const refreshAt = Math.min(deadline,
       core.toTimestampMs(view.alliedScore.updated_at) + DATA_STALE_MS + 1,
       notice.kind === "unverified" ? Infinity : roster.sampledAt + DATA_STALE_MS + 1);
-    return { ...notice, nextBonus: state.finishBonusDue ? chain.hits + 1 : undefined };
+    const nextBonus = chain.hitsToBonus === 1 ? chain.hits + 1 : undefined;
+    const guardKey = notice.kind === "urgent"
+      ? [state.session?.playerId, view.ownFactionId, view.enemyFactionId, view.alliedScore.start, state.attackTargetId, nextBonus, deadline].join(":")
+      : undefined;
+    return { ...notice, nextBonus, guardKey, refreshAt };
+  }
+
+  // A click or sound can arrive between a score update and the next rendered frame.
+  function liveAttackBonus() {
+    const ownFactionId = String(state.session?.factionId || "");
+    const view = { ownFactionId, enemyFactionId: currentEnemyFactionId(), alliedScore: core.scoreForFaction(state.scores, ownFactionId) };
+    if (targetPageFactionEligible(view)) return currentAttackBonus(view);
   }
 
   function attackBonusNoticeMarkup(notice) {
@@ -6055,9 +6099,55 @@
     return `<span class="wc-bonus-notice ${notice.kind}" role="status"><strong>${escapeHtml(notice.label)}</strong>${escapeHtml(notice.detail)}</span>`;
   }
 
+  function finishAllowed(group, notice) {
+    const permission = state.finishPermission;
+    return !!permission && permission.group === group && permission.key === notice?.guardKey
+      && permission.until > trustedNowMs();
+  }
+
+  function toggleFinishPermission(event) {
+    const notice = liveAttackBonus();
+    const mount = currentFinishMount(!!notice?.guardKey);
+    const banner = event.currentTarget.parentElement;
+    if (!mount || !alertSettings.confirmOutsideBonus || banner.nextElementSibling !== mount.before
+      || state.finishGuardKey !== notice.guardKey) {
+      scheduleRender();
+      return;
+    }
+    state.finishPermission = finishAllowed(mount.before, notice) ? null
+      : { group: mount.before, key: notice.guardKey, until: trustedNowMs() + 10_000 };
+    syncFinishBonus(mount, notice);
+  }
+
+  // Only intercept clicks on Torn's three recognized finishing choices. Never
+  // synthesize a click, queue an action or modify Torn's disabled state.
+  function guardFinishClick(event) {
+    if (!state.attackTargetId || !alertSettings.confirmOutsideBonus || event.defaultPrevented
+      || !event.target?.closest?.("[class*='dialogButtons'], [class*='dialogWrapper']")
+      || event.target.closest(`#${FINISH_BONUS_ID}`)) return;
+    const notice = liveAttackBonus();
+    if (!notice?.guardKey) return;
+    const mount = currentFinishMount(true);
+    if (!mount?.buttons.some(button => button.contains(event.target) && !button.matches(':disabled, [aria-disabled="true"]'))) return;
+    if (finishAllowed(mount.before, notice)) {
+      state.finishPermission = null;
+      scheduleRender();
+      return;
+    }
+    syncFinishBonus(mount, notice);
+    const confirm = document.getElementById(FINISH_BONUS_ID)?.querySelector("button");
+    if (!confirm?.getClientRects().length) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    confirm.focus();
+  }
+
   function syncFinishBonus(mount, notice) {
     let banner = document.getElementById(FINISH_BONUS_ID);
     state.finishGroup = mount?.before ?? null;
+    const guarded = !!mount && !!notice?.guardKey && alertSettings.confirmOutsideBonus;
+    state.finishGuardKey = guarded ? notice.guardKey : null;
+    if (!guarded || !finishAllowed(mount.before, notice)) state.finishPermission = null;
     if (!mount || !notice) {
       banner?.remove();
       return;
@@ -6065,21 +6155,52 @@
     if (!banner) {
       banner = document.createElement("div");
       banner.id = FINISH_BONUS_ID;
-      banner.setAttribute("role", "status");
-      banner.setAttribute("aria-atomic", "true");
-      banner.append(document.createElement("strong"), document.createElement("span"));
+      const message = document.createElement("div");
+      message.setAttribute("role", "status");
+      message.setAttribute("aria-atomic", "true");
+      message.append(document.createElement("strong"), document.createElement("span"));
+      banner.append(message);
     }
-    const guidance = notice.kind === "urgent" ? "Outside war target. Wait for a teammate to land the bonus on a war target."
+    let confirm = banner.querySelector("button");
+    if (guarded) {
+      if (!confirm) {
+        confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.addEventListener("click", toggleFinishPermission);
+        banner.append(confirm);
+      }
+      const label = state.finishPermission ? "Cancel" : "Allow one finish";
+      if (confirm.textContent !== label) confirm.textContent = label;
+      confirm.setAttribute("aria-pressed", String(!!state.finishPermission));
+      if (state.finishPermission) state.attackBonusRefreshAt = Math.min(notice.refreshAt, state.finishPermission.until);
+    } else {
+      confirm?.remove();
+    }
+    const guidance = notice.kind === "urgent" ? "Outside war target. Wait for a teammate to take the bonus."
+      : notice.kind === "outside" ? "Outside war target. Save the bonus for a war hit."
       : notice.kind === "war" ? "This is a war target." : "Check the target’s faction before finishing.";
-    const headline = `Next hit is bonus #${notice.nextBonus.toLocaleString("en-US")}.`;
-    if (banner.firstElementChild.textContent !== headline) banner.firstElementChild.textContent = headline;
-    if (banner.lastElementChild.textContent !== guidance) banner.lastElementChild.textContent = guidance;
+    const headline = notice.nextBonus ? `Next hit is bonus #${notice.nextBonus.toLocaleString("en-US")}.` : notice.detail;
+    const message = banner.firstElementChild;
+    const [title, advice, override] = message.children;
+    if (title.textContent !== headline) title.textContent = headline;
+    if (advice.textContent !== guidance) advice.textContent = guidance;
+    advice.setAttribute("aria-hidden", String(!!state.finishPermission));
+    if (guarded) {
+      const active = override || document.createElement("span");
+      if (!override) {
+        active.textContent = "Non-war target. Choose one action below within 10s.";
+        message.append(active);
+      }
+      active.setAttribute("aria-hidden", String(!state.finishPermission));
+    } else {
+      override?.remove();
+    }
     banner.className = notice.kind;
     if (banner.parentElement !== mount.parent || banner.nextElementSibling !== mount.before) mount.parent.insertBefore(banner, mount.before);
   }
 
-  function currentFinishMount() {
-    if (!state.finishBonusDue || !state.attackTargetId) return null;
+  function currentFinishMount(due = state.finishBonusDue) {
+    if (!due || !state.attackTargetId) return null;
     const mount = findAttackFinishChoices();
     // Torn can update the URL before replacing the previous fight's result.
     if (state.previousFinishGroup && mount?.before === state.previousFinishGroup) return null;
@@ -6227,6 +6348,8 @@
       return false;
     }
     const bonus = currentAttackBonus(view);
+    state.attackBonusRefreshAt = bonus?.refreshAt || 0;
+    state.finishBonusDue = !!bonus?.nextBonus || bonus?.kind === "outside";
     const finishMount = currentFinishMount();
     syncFinishBonus(finishMount, bonus);
     const mountPoint = targetContextMountPoint();
@@ -6714,6 +6837,9 @@
         persistNotificationSettings();
       });
     });
+    panel.querySelector('[data-field="confirm-outside-bonus"]')?.addEventListener("change", event => {
+      updateAlertSettings({ ...alertSettings, confirmOutsideBonus: event.currentTarget.checked });
+    });
     panel.querySelectorAll("[data-sound-kind]").forEach(input => {
       input.addEventListener("change", () => updateAlertSettings({ ...alertSettings, [input.dataset.soundKind]: input.checked }));
     });
@@ -6997,6 +7123,7 @@
     const targetChanged = nextAttackTargetId !== state.attackTargetId
       || nextProfileTargetId !== state.profileTargetId;
     if (targetChanged) {
+      state.finishPermission = null;
       state.previousFinishGroup = state.attackTargetId && nextAttackTargetId ? state.finishGroup : null;
       state.attackTargetId = nextAttackTargetId;
       state.profileTargetId = nextProfileTargetId;
@@ -7038,6 +7165,7 @@
 
   function syncVisibilityState() {
     if (document.visibilityState === "hidden") {
+      state.finishPermission = null;
       cancelScheduledRender();
       syncForegroundState();
       return;
@@ -7156,6 +7284,7 @@
   }, 150);
 
   document.addEventListener("visibilitychange", syncVisibilityState);
+  window.addEventListener("click", guardFinishClick, true);
   document.addEventListener("pointerdown", armAlertAudio, { passive: true });
   document.addEventListener("keydown", armAlertAudio);
   document.addEventListener("focusin", (event) => {

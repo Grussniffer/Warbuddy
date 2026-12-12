@@ -10,6 +10,12 @@ On your faction's frontend, open:
 - `/releases?tab=dibs` for the complete ticket-lottery player/admin guide.
 - `/releases?tab=changes` for product release notes.
 
+## 0.1.82
+
+- A red warning appears on non-war targets within five hits of a bonus. With **Options → Alert sounds → Bonus hit** enabled, a distinct alarm sounds once when the next hit is the bonus and you are viewing a confirmed non-war target.
+- At that point, wait for a teammate to take the bonus or choose **Allow one finish**, then use Torn’s own **Leave**, **Mug** or **Hospitalize** within 10 seconds. You can cancel the override. Warbuddy never selects or submits an action for you.
+- For warnings alone, turn off **Options → Confirm non-war bonus hits**. This setting is saved for your player. War targets, uncertain rosters and stale data never require confirmation. Warbuddy uses the existing live feed and cannot guarantee the order of simultaneous hits.
+
 ## 0.1.81
 
 - During a ranked war, **Next hit is bonus #N** appears directly above Torn’s Leave, Mug and Hospitalize choices when your faction is one hit from a chain bonus. It identifies war targets, warns about outside hits and asks you to check the faction if the roster is inconclusive. The banner follows the existing live chain feed.

@@ -9,7 +9,7 @@
   const soundOptions = [
     { id: "dibs", name: "Dibs", description: "10s before hospital release", testLabel: "Test Dibs" },
     { id: "chain", name: "Chain warning", description: "", testLabel: "Test chain" },
-    { id: "bonus", name: "Bonus hit", description: "Within 5 hits of a bonus", testLabel: "Test bonus" },
+    { id: "bonus", name: "Bonus hit", description: "Within 5 hits, plus an alarm on a non-war target if the next hit is the bonus", testLabel: "Test bonus" },
   ];
   const minimumChainSeconds = 1;
   const maximumChainSeconds = 300;
@@ -63,7 +63,8 @@
   const soundPresets = Object.assign({}, ...Object.values(soundPresetGroups));
 
   function normalizeSettings(value) {
-    const settings = { dibs: true, chain: false, bonus: false, chainSeconds: 60, volume: "medium", presets: { ...defaultPresets } };
+    const settings = { dibs: true, chain: false, bonus: false, confirmOutsideBonus: value?.confirmOutsideBonus !== false,
+      chainSeconds: 60, volume: "medium", presets: { ...defaultPresets } };
     for (const { id } of soundOptions) {
       if (typeof value?.[id] === "boolean") settings[id] = value[id];
       const preset = value?.presets?.[id];
@@ -123,7 +124,7 @@
       return { ...chain, expiresAt };
     }
 
-    function pending({ playerId, factionId, now, settings, alliedScore, dibs, enemyMembers = [], rosterSampledAt }) {
+    function pending({ playerId, factionId, now, settings, alliedScore, dibs, enemyMembers = [], rosterSampledAt, outsideBonus }) {
       playerId = String(playerId || "");
       factionId = String(factionId || "");
       if (!playerId || !factionId || !Number.isFinite(now)) return [];
@@ -135,9 +136,18 @@
           kind: "chain", key: `chain:${scope}:${hits}:${expiresAt}`, at: expiresAt - settings.chainSeconds * 1_000, expiresAt,
         });
         const bonus = settings.bonus ? nextChainBonus(hits) : undefined;
-        if (bonus !== undefined && bonus - hits <= 5) alerts.push({
-          kind: "bonus", key: `bonus:${scope}:${run}:${bonus}`, at: now, expiresAt,
-        });
+        if (bonus !== undefined && bonus - hits <= 5) {
+          const key = `bonus:${scope}:${run}:${bonus}`;
+          const cue = { kind: "bonus", key, at: now, expiresAt };
+          if (outsideBonus === bonus && bonus === hits + 1) {
+            // Warn once even if the five-hit cue has already played. If the
+            // player arrives at the last hit, skip the ordinary fanfare.
+            cue.key = `outside:${key}`;
+            cue.replaces = key;
+            cue.preset = settings.presets.bonus === "two-tone-alarm" ? "warning-pulse" : "two-tone-alarm";
+          }
+          alerts.push(cue);
+        }
       }
       return alerts.filter(({ key, expiresAt }) => expiresAt > now && !heard.has(key));
     }

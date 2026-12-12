@@ -34,11 +34,12 @@ test('the live Warbuddy render puts the next bonus beside usable finishing contr
     </script>
     <script>${source('core.cjs')}</script><script>${source('war-alerts.cjs')}</script>
     <script>${localScript}
-      globalThis.fixture = { state, render };
+      window.addEventListener('click', guardFinishClick, true);
+      globalThis.fixture = { state, render, alertSettings };
     })();</script>
     <script>
     try {
-      const {state,render} = fixture;
+      const {state,render,alertSettings} = fixture;
       const now = Date.now(), iso = t => new Date(t).toISOString();
       const score = { factionId: '10', opponentFactionId: '20', start: iso(now - 60000),
         chain: 99, chain_timer: iso(now + 180000), updated_at: iso(now - 500) };
@@ -52,24 +53,59 @@ test('the live Warbuddy render puts the next bonus beside usable finishing contr
         state.rosters.set('20', { fullRoster: true, version: 2, sampledAt: now - 500, members: [{ member_id: id, faction_id: '20' }] });
       }
       const banner = () => document.querySelector('#warbuddy-finish-bonus');
+      const allow = () => banner()?.querySelector('button');
       let group = document.querySelector('.dialogButtons___fixture');
+      let clicks = 0;
+      document.addEventListener('click', e => { if (group.contains(e.target)) clicks++; });
       const nativeButtons = [...group.children];
       setRoster(42); render();
       results.warText = banner()?.innerText;
       results.adjacent = banner()?.nextElementSibling === group;
       results.buttonsPreserved = nativeButtons.every((b,i) => group.children[i] === b && !b.disabled);
+      nativeButtons.forEach(button => button.click());
+      results.warPassed = clicks === 3 && !allow();
       group.replaceWith(group.cloneNode(true)); group = document.querySelector('.dialogButtons___fixture');
       setRoster(53); render();
       results.outsideText = banner()?.innerText;
       results.unique = document.querySelectorAll('#warbuddy-finish-bonus').length === 1 && banner()?.nextElementSibling === group;
-      let clicks = 0;
-      group.addEventListener('click', () => clicks++);
+      results.fits = banner().getBoundingClientRect().right <= innerWidth && banner().scrollWidth <= banner().clientWidth;
       for (const button of group.querySelectorAll('button')) button.click();
-      results.clicks = clicks;
+      const leave = () => group.querySelector('span').click();
+      leave();
+      results.blocked = clicks === 3 && document.activeElement === allow() && allow().textContent === 'Allow one finish';
+      const rowTop = group.getBoundingClientRect().top;
+      allow().click(); render();
+      results.stable = group.getBoundingClientRect().top === rowTop;
+      results.noAutoClick = clicks === 3 && allow().textContent === 'Cancel';
+      allow().click(); leave();
+      results.cancelled = clicks === 3;
+      allow().click(); leave(); leave();
+      results.oneClickOnly = clicks === 4;
+      allow().click(); state.finishPermission.until = now - 1; leave();
+      results.expiry = clicks === 4;
+      allow().click();
+      group.replaceWith(group.cloneNode(true)); group = document.querySelector('.dialogButtons___fixture');
+      render(); leave();
+      results.replacement = clicks === 4 && !state.finishPermission;
+      alertSettings.confirmOutsideBonus = false; render(); leave();
+      results.warningsOnly = clicks === 5 && !allow() && banner().classList.contains('urgent');
+      alertSettings.confirmOutsideBonus = true; render();
+      setRoster(42); leave();
+      results.rosterChangeBeforeRender = clicks === 6;
+      setRoster(53); score.chain = 100; leave();
+      results.bonusTakenBeforeRender = clicks === 7;
+      score.chain = 249; leave();
+      results.bonusArrivedBeforeRender = clicks === 7 && !!allow();
+      score.updated_at = iso(now - 60000); leave();
+      results.stalePassed = clicks === 8;
+      score.updated_at = iso(now);
       state.rosters.clear(); render(); results.unknownText = banner()?.innerText;
-      score.chain = 100; render(); results.milestonePassed = !banner();
-      score.chain = 249; score.updated_at = iso(now - 60000); render(); results.staleCleared = !banner();
-      score.updated_at = iso(now); setRoster(42); render(); results.at250 = banner()?.innerText;
+      leave(); results.unverifiedPassed = clicks === 9 && !allow();
+      score.chain = 250; render(); results.milestonePassed = !banner();
+      setRoster(53); score.chain = 495; render(); leave();
+      results.earlyWarning = clicks === 10 && !allow() && banner().textContent.includes('5 hits');
+      score.chain = 499; score.updated_at = iso(now - 60000); render(); results.staleCleared = !banner();
+      score.updated_at = iso(now); setRoster(42); render(); results.at500 = banner()?.innerText;
       group.remove(); render(); results.noResultBanner = !banner();
       results.requests = requests.length;
     } catch (err) { results.error = String(err?.stack || err); }
@@ -92,11 +128,12 @@ test('the live Warbuddy render puts the next bonus beside usable finishing contr
       assert.match(details.warText, /this is a war target/i);
       assert.match(details.outsideText, /outside|non-war/i);
       assert.match(details.unknownText, /check.*faction|unverified/i);
-      assert.match(details.at250, /next hit is bonus #250/i);
-      for (const check of ['adjacent', 'buttonsPreserved', 'unique', 'milestonePassed', 'staleCleared', 'noResultBanner']) {
+      assert.match(details.at500, /next hit is bonus #500/i);
+      for (const check of ['adjacent', 'buttonsPreserved', 'unique', 'milestonePassed', 'staleCleared', 'noResultBanner',
+        'fits', 'stable', 'warPassed', 'blocked', 'noAutoClick', 'cancelled', 'oneClickOnly', 'expiry', 'replacement', 'warningsOnly',
+        'rosterChangeBeforeRender', 'bonusTakenBeforeRender', 'bonusArrivedBeforeRender', 'stalePassed', 'unverifiedPassed', 'earlyWarning']) {
         assert.equal(details[check], true, check);
       }
-      assert.equal(details.clicks, 3);
       assert.equal(details.requests, 0);
     }
   } finally {

@@ -138,6 +138,39 @@ test("sound scheduling uses the saved roster observation and deduplicates a cue 
   assert.equal(expired.api.pendingAlertSounds(now).length, 0);
 });
 
+test("a non-war alarm replaces the ordinary bonus cue even across tabs", async () => {
+  const presets = [];
+  const options = {
+    alertSettings: warAlerts.normalizeSettings({ dibs: false, bonus: true }),
+    liveAttackBonus: () => ({ kind: "urgent", nextBonus: 100 }),
+    alertAudio: { play(kind, volume, delay, preset) { presets.push(preset); return true; } },
+  };
+  const attack = fixture(options);
+  const roster = fixture({ ...options, storage: attack.globals.storage });
+  attack.state.attackTargetId = 77;
+  const score = { factionId: "10", chain: 99, start: iso(now - 60000), chain_timer: iso(now + 90000) };
+  for (const f of [attack, roster, attack]) {
+    f.globals.document.visibilityState = "visible";
+    f.state.scores.set("10", score);
+    f.api.checkAlertSounds();
+    await nextTask();
+  }
+  assert.deepEqual(presets, ["two-tone-alarm"]);
+});
+
+test("the confirmation setting is local to a player, independent of sound and invalidates a pending override", () => {
+  const f = fixture({ armAlertAudio() {}, scheduleRender() {}, escapeHtml: String, alertStatus: "" });
+  f.state.finishPermission = { key: "prior" };
+  f.api.updateAlertSettings({ ...f.globals.alertSettings, confirmOutsideBonus: false });
+  assert.equal(f.state.finishPermission, null);
+  assert.equal(JSON.parse(f.sharedData.get("test-alerts:1")).confirmOutsideBonus, false);
+  f.api.loadAlertPreferences("2");
+  assert.match(f.api.soundSettingsMarkup(), /data-field="confirm-outside-bonus" checked/);
+  f.api.loadAlertPreferences("1");
+  assert.doesNotMatch(f.api.soundSettingsMarkup(), /data-field="confirm-outside-bonus" checked/);
+  assert.equal(f.globals.alertSettings.bonus, false);
+});
+
 test("compatible HTTP data is usable for foreground sounds only", () => {
   const f = fixture({ isTornPda: true });
   f.state.phase = "fallback";
